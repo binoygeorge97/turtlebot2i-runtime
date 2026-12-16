@@ -1,1 +1,127 @@
 # turtlebot2i-runtime
+
+A standalone C++20 runtime for the TurtleBot 2i, with no ROS. One process
+reads the robot's sensors straight from USB, makes control decisions on
+pinned real-time threads, and writes motor commands back. Threads pass
+data through fixed, lock-free buffers, so the control path does no heap
+allocation and takes no locks.
+
+**Status: phase 1.** The Kobuki base drives under keyboard teleop at 50 Hz.
+Bumper, cliff, wheel-drop and over-current stops take effect within the same
+tick, and the program reports its own latency. The arm, cameras and neural
+inference come in later phases (see [docs/architecture.md](docs/architecture.md)).
+
+## How the code is laid out
+
+Each folder under `src/` is one layer. A layer only uses the layers above it
+in this list, so you can read the code top to bottom.
+
+```
+src/
+├── core/                  Building blocks with no robot knowledge
+│   ├── clock.hpp            one monotonic clock, in nanoseconds
+│   ├── spsc_ring.hpp        lock-free queue: one producer, one consumer
+│   ├── mailbox.hpp          lock-free "latest value wins" slot (triple buffer)
+│   ├── seqlock.hpp          lock-free snapshot: one writer, many readers
+│   ├── latency_histogram.hpp  allocation-free timing statistics
+│   └── realtime.*           pin a thread to a core, SCHED_FIFO, lock memory
+│
+├── drivers/kobuki/        Talking to the Kobuki base over serial
+│   ├── protocol.hpp         packet layout, ids, bit masks, plain structs
+│   ├── frame_parser.*       raw bytes -> checksum-valid packets -> Feedback
+│   ├── packet_builder.*     commands -> bytes; (v, w) -> speed + radius
+│   └── serial_port.*        termios raw mode, 115200 baud, FTDI low latency
+│
+├── control/               Deciding what the base should do
+│   ├── messages.hpp         MotionCommand and BaseState, shared between threads
+│   ├── safety_supervisor.*  latches bumper/cliff/wheel-drop/over-current faults
+│   └── base_controller.*    one control tick: safety, limits, ramps, output
+│
+└── app/                   Wiring it together into a program
+    ├── shared_state.hpp     the ONLY data threads share
+    ├── control_loop.*       the real-time thread: packet in -> command out
+    ├── keyboard_teleop.*    drive from the terminal
+    └── main.cpp             start-up order, shutdown, latency report
+
+tools/fake_kobuki.cpp      a simulated Kobuki on a pseudo terminal
+tests/                     unit tests (no external test library needed)
+docs/architecture.md       threads, buffers, safety rules, roadmap
+```
+
+Two rules keep this readable:
+
+- `control/` does no I/O and reads no clock. Time and sensor data are passed
+  in, so every control decision can be unit-tested and replayed exactly.
+- Threads share nothing except what is in `app/shared_state.hpp`.
+
+## How data flows (phase 1)
+
+```
+Kobuki ──serial──▶ control thread ──serial──▶ Kobuki
+ (50 Hz feedback)   parse → safety → limits → speed/radius
+                        ▲                 │
+       MotionCommand    │                 │ BaseState
+       (Mailbox)        │                 ▼ (SeqLock)
+                    keyboard teleop (main thread, prints status)
+```
+
+The Kobuki's own 50 Hz feedback drives the control thread. Each packet that
+arrives triggers exactly one tick and one command, so there is no second timer
+that can drift against the base.
+
+## Build
+
+Needs a C++20 compiler (GCC 13+ or Clang 17+) and CMake 3.20+. Nothing else.
+
+```bash
+cmake -S . -B build                      # add -DTB_TARGET_NUC=ON on the robot
+cmake --build build -j
+./build/unit_tests                       # or: ctest --test-dir build
+```
+
+Options: `-DTB_TARGET_NUC=ON` tunes code for the NUC's Celeron J3455, and
+`-DTB_SANITIZE=ON` builds with AddressSanitizer and UndefinedBehaviorSanitizer.
+
+## Run without the robot
+
+```bash
+./build/fake_kobuki --bump-at 5          # prints e.g. "fake Kobuki on /dev/pts/3"
+./build/turtlebot_runtime --port /dev/pts/3 --no-realtime
+```
+
+Drive with `w`/`s` (speed), `a`/`d` (turn) and `space` (stop). Five seconds
+in, the fake bumper fires, and the status line shows `faults: BUMPER` with
+output velocity 0. Press `c` to clear, and `q` to quit and print the latency
+report.
+
+## Run on the robot
+
+```bash
+sudo ./build/turtlebot_runtime --port /dev/ttyUSB0
+```
+
+Root (or `CAP_SYS_NICE` and `CAP_IPC_LOCK`) is needed to lock memory and to
+run the control thread under `SCHED_FIFO` on core 1. Without them the program
+still runs, but warns that it is not real-time.
+
+On exit it prints something like:
+
+```
+packet period                n=174      p50<= 20.000 ms  p99<= 21.120 ms  max= 22.244 ms
+packet -> command latency    n=175      p50<=  0.020 ms  p99<=  0.030 ms  max=  0.056 ms
+```
+
+(Those numbers come from the fake Kobuki on a desktop. The robot's own
+numbers are the phase 1 deliverable.)
+
+## Safety behaviour
+
+| Event | Response | Resumes when |
+| --- | --- | --- |
+| Bumper, cliff, wheel drop, motor over-current | Velocity 0 on the same tick, fault latched | Cause gone **and** operator presses `c` |
+| 3 control ticks in a row over 5 ms | Velocity 0, fault latched | Loop back on time **and** operator presses `c` |
+| Operator command older than 100 ms | Ramp down to 0 | A fresh command arrives |
+| No packet from the base for 60 ms | Link marked lost, zero commands sent | Packets resume |
+| Program exits | A final zero-velocity command is sent | n/a |
+
+Keep a hand near the robot's power switch anyway.
