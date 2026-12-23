@@ -29,9 +29,10 @@ void SerialPort::close() {
     }
 }
 
-core::Status SerialPort::open(const std::string& path) {
+core::Status SerialPort::open(const std::string& path, Access access) {
     close();
-    fd_ = ::open(path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    const int mode = (access == Access::ReadOnly) ? O_RDONLY : O_RDWR;
+    fd_ = ::open(path.c_str(), mode | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) {
         return errno_failure("open " + path);
     }
@@ -53,7 +54,7 @@ core::Status SerialPort::open(const std::string& path) {
     if (tcsetattr(fd_, TCSANOW, &tty) != 0) {
         return errno_failure("tcsetattr");
     }
-    tcflush(fd_, TCIOFLUSH);
+    tcflush(fd_, (access == Access::ReadOnly) ? TCIFLUSH : TCIOFLUSH);
 
     // FTDI chips buffer incoming bytes for up to 16 ms by default before
     // handing them to the host. That is most of a 20 ms control period, so

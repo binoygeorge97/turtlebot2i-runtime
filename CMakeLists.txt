@@ -70,6 +70,10 @@ target_link_libraries(turtlebot_runtime PRIVATE tb_control)
 add_executable(fake_kobuki tools/fake_kobuki.cpp)
 target_link_libraries(fake_kobuki PRIVATE tb_kobuki)
 
+# Listen-only check of the real base: opens the port read-only, sends nothing
+add_executable(kobuki_monitor tools/kobuki_monitor.cpp)
+target_link_libraries(kobuki_monitor PRIVATE tb_kobuki)
+
 # ---------------------------------------------------------------------------
 # Tests:  ctest --output-on-failure   (or run ./unit_tests directly)
 # ---------------------------------------------------------------------------

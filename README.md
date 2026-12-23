@@ -94,6 +94,30 @@ in, the fake bumper fires, and the status line shows `faults: BUMPER` with
 output velocity 0. Press `c` to clear, and `q` to quit and print the latency
 report.
 
+## Listen to the robot without driving it
+
+```bash
+./build/kobuki_monitor --port /dev/ttyUSB0 --seconds 10
+```
+
+`kobuki_monitor` opens the serial port read-only, so it cannot send the base
+anything. It prints one line of decoded sensors per second, then a summary:
+packet rate, checksum errors, which sub-payloads arrived and the packet
+period. Add `--record FILE` to save the raw bytes. The user needs to be in
+the `dialout` group to open the port.
+
+On the real base (2026-12-23, on the adapter, standing still) it reports:
+
+```
+10.01 s, 32644 bytes, 502 packets ok (50.1 Hz), 0 checksum errors
+packets without sensor block: 0, wrong-size blocks: 0, base clock steps other than 20 ms: 0
+blocks seen (id:count): 1:502 3:502 4:502 5:502 6:502 16:502
+packet period (host clock)   n=501      p50<= 19.990 ms  p99<= 20.280 ms  max= 20.420 ms
+```
+
+The first 324 bytes of such a capture are checked in as
+`tests/kobuki_capture.hpp`, and the unit tests decode them.
+
 ## Run on the robot
 
 ```bash
