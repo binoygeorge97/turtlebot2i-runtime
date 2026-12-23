@@ -61,8 +61,12 @@ void print_status(double t, const kobuki::Feedback& fb) {
         std::printf("  cliff adc L=%u C=%u R=%u",
                     fb.cliff_adc.left, fb.cliff_adc.center, fb.cliff_adc.right);
     }
-    if (fb.has_raw_gyro) {
-        std::printf("  gyro x%u", fb.raw_gyro.sample_count);
+    std::printf("  rate=%+.2f deg/s", fb.inertial.angle_rate_centideg / 100.0);
+    if (fb.has_raw_gyro && fb.raw_gyro.sample_count > 0) {
+        const auto& g = fb.raw_gyro.samples[0];
+        std::printf("  raw gyro x%u [%+.2f %+.2f %+.2f] deg/s", fb.raw_gyro.sample_count,
+                    g.x * kobuki::kGyroDegPerSecPerDigit, g.y * kobuki::kGyroDegPerSecPerDigit,
+                    g.z * kobuki::kGyroDegPerSecPerDigit);
     }
     std::printf("\n");
     std::fflush(stdout);
