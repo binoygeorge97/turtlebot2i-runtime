@@ -74,6 +74,10 @@ target_link_libraries(fake_kobuki PRIVATE tb_kobuki)
 add_executable(kobuki_monitor tools/kobuki_monitor.cpp)
 target_link_libraries(kobuki_monitor PRIVATE tb_kobuki)
 
+# First motion test: one short, slow, capped wheel run with the robot propped up
+add_executable(kobuki_wheel_test tools/kobuki_wheel_test.cpp)
+target_link_libraries(kobuki_wheel_test PRIVATE tb_kobuki)
+
 # ---------------------------------------------------------------------------
 # Tests:  ctest --output-on-failure   (or run ./unit_tests directly)
 # ---------------------------------------------------------------------------

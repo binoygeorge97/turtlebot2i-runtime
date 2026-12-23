@@ -1,0 +1,304 @@
+// kobuki_wheel_test.cpp
+//
+// The first program allowed to move the base: one short, slow wheel run with
+// the robot propped up so the wheels spin in the air.
+//
+//   kobuki_wheel_test --port /dev/ttyUSB0 --wheels-off-floor
+//                     [--speed 0.05] [--seconds 2] [--spin] [--reverse]
+//
+// What it does, in order:
+//   1. Listens for 0.5 s without sending anything, and refuses to continue
+//      if the base is silent, a bumper is pressed or a motor is over current.
+//   2. Ramps up over 0.5 s, holds, ramps down over 0.5 s. One command per
+//      feedback packet (50 Hz).
+//   3. Sends zero velocity and prints how far each wheel turned.
+//
+// Limits that cannot be changed from the command line:
+//   speed    at most 0.10 m/s at the wheel   (kMaxSpeed)
+//   duration at most 5 s of motion           (kMaxSeconds)
+//
+// It stops (zero velocity, then exit) on any of:
+//   * Ctrl-C, SIGTERM, or the terminal / SSH session going away
+//   * a bumper press  -- so tapping the bumper is the manual stop
+//   * motor over-current reported by the base
+//   * no packet from the base for 100 ms
+//   * the time limit
+// A small guard process is started before the first motion command. If this
+// program dies for any reason, even kill -9 or a crash, the guard notices
+// and sends the stop itself.
+//
+// --port has no default and --wheels-off-floor is required, so it cannot be
+// started by a stray command.
+
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+#include "core/clock.hpp"
+#include "drivers/kobuki/frame_parser.hpp"
+#include "drivers/kobuki/packet_builder.hpp"
+#include "drivers/kobuki/protocol.hpp"
+#include "drivers/kobuki/serial_port.hpp"
+
+namespace {
+
+using namespace tb;
+
+constexpr double kMaxSpeed = 0.10;    // m/s at the wheel
+constexpr double kMaxSeconds = 5.0;   // of motion, ramps included
+constexpr double kRampSeconds = 0.5;
+constexpr core::TimeNs kListenNs = 500 * core::kNsPerMs;
+constexpr core::TimeNs kLinkTimeoutNs = 100 * core::kNsPerMs;
+constexpr core::TimeNs kSettleNs = 500 * core::kNsPerMs;
+
+volatile std::sig_atomic_t g_stop = 0;
+void on_signal(int) { g_stop = 1; }
+
+void send(kobuki::SerialPort& port, const kobuki::BaseControl& cmd) {
+    kobuki::PacketBuilder packet;
+    packet.add_base_control(cmd);
+    (void)port.write_all(packet.finish());
+}
+
+void send_stop(kobuki::SerialPort& port) {
+    for (int i = 0; i < 5; ++i) {
+        send(port, {});
+        ::usleep(20'000);
+    }
+}
+
+// Starts the guard: a child process that shares the serial port and waits on
+// a pipe. The parent never writes to the pipe, so the child's read() returns
+// only when the parent has exited, however that happened. Returns false if
+// the guard could not be started.
+bool start_stop_guard(kobuki::SerialPort& port) {
+    int fds[2];
+    if (::pipe(fds) != 0) return false;
+    const pid_t pid = ::fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        ::close(fds[1]);
+        ::setsid();  // leave the terminal's session: a hang-up must not kill us
+        for (int sig : {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE}) std::signal(sig, SIG_IGN);
+        char byte;
+        while (::read(fds[0], &byte, 1) > 0) {
+        }
+        send_stop(port);
+        ::_exit(0);
+    }
+    ::close(fds[0]);  // keep fds[1] open for as long as we live
+    return true;
+}
+
+// Encoders are 16-bit counters that wrap; the signed difference is right as
+// long as a wheel moves less than 32768 ticks between two readings.
+int tick_delta(std::uint16_t now, std::uint16_t before) {
+    return static_cast<std::int16_t>(static_cast<std::uint16_t>(now - before));
+}
+
+// Speed profile: 0 -> 1 over the ramp, 1 while holding, 1 -> 0 at the end.
+double profile(double t, double total) {
+    if (t < 0.0 || t >= total) return 0.0;
+    return std::min({1.0, t / kRampSeconds, (total - t) / kRampSeconds});
+}
+
+[[noreturn]] void usage(const char* argv0) {
+    std::fprintf(stderr,
+                 "usage: %s --port PATH --wheels-off-floor [--speed M_PER_S] "
+                 "[--seconds N] [--spin] [--reverse]\n"
+                 "  speed is capped at %.2f m/s, seconds at %.0f\n",
+                 argv0, kMaxSpeed, kMaxSeconds);
+    std::exit(2);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string port_path;
+    bool confirmed = false;
+    bool spin = false;
+    bool reverse = false;
+    double speed = 0.05;
+    double seconds = 2.0;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--port" && i + 1 < argc) port_path = argv[++i];
+        else if (arg == "--wheels-off-floor") confirmed = true;
+        else if (arg == "--speed" && i + 1 < argc) speed = std::atof(argv[++i]);
+        else if (arg == "--seconds" && i + 1 < argc) seconds = std::atof(argv[++i]);
+        else if (arg == "--spin") spin = true;
+        else if (arg == "--reverse") reverse = true;
+        else usage(argv[0]);
+    }
+    if (port_path.empty()) usage(argv[0]);
+    if (!confirmed) {
+        std::fprintf(stderr,
+                     "refusing to move: prop the robot up so both wheels are off the "
+                     "floor, then add --wheels-off-floor\n");
+        return 2;
+    }
+    if (!(speed > 0.0) || speed > kMaxSpeed) {
+        std::fprintf(stderr, "refusing: --speed must be in (0, %.2f] m/s\n", kMaxSpeed);
+        return 2;
+    }
+    if (!(seconds >= 2.0 * kRampSeconds) || seconds > kMaxSeconds) {
+        std::fprintf(stderr, "refusing: --seconds must be in [%.1f, %.0f]\n",
+                     2.0 * kRampSeconds, kMaxSeconds);
+        return 2;
+    }
+
+    // Any way the session can end sets g_stop; a failed write to a closed
+    // terminal must not kill us before the stop command goes out.
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    std::signal(SIGHUP, on_signal);
+    std::signal(SIGQUIT, on_signal);
+    std::signal(SIGPIPE, on_signal);
+
+    kobuki::SerialPort port;
+    if (const auto s = port.open(port_path); !s.ok) {
+        std::fprintf(stderr, "error: %s\n", s.message.c_str());
+        return 1;
+    }
+
+    // Wheel speeds for the run. Spin turns the wheels in opposite directions.
+    const double sign = reverse ? -1.0 : 1.0;
+    const double v_peak = spin ? 0.0 : sign * speed;
+    const double w_peak = spin ? sign * speed / (kobuki::kWheelBaseM / 2.0) : 0.0;
+
+    kobuki::FrameParser parser;
+    std::array<std::uint8_t, 256> rx{};
+    kobuki::Feedback first{};
+    kobuki::Feedback last{};
+    bool have_first = false;
+    int max_pwm = 0;
+    int max_current_10ma = 0;
+    const char* stop_reason = "finished";
+
+    enum class Phase { Listen, Move, Settle, Done };
+    Phase phase = Phase::Listen;
+    const core::TimeNs start = core::now_ns();
+    core::TimeNs phase_start = start;
+    core::TimeNs last_packet = start;
+    const auto total_ns = static_cast<core::TimeNs>(seconds * core::kNsPerSec);
+
+    std::printf("listening for 0.5 s before moving...\n");
+    std::fflush(stdout);
+
+    while (phase != Phase::Done) {
+        const long n = port.read_some(rx, 20);
+        const core::TimeNs now = core::now_ns();
+
+        bool packet = false;
+        for (long i = 0; i < n; ++i) {
+            if (!parser.push(rx[static_cast<std::size_t>(i)])) continue;
+            const kobuki::Feedback fb = kobuki::decode_feedback(parser.payload());
+            if (!fb.has_basic) continue;
+            if (!have_first) {
+                first = fb;
+                have_first = true;
+            }
+            last = fb;
+            last_packet = now;
+            packet = true;
+        }
+
+        // ---- Reasons to stop, checked every pass ----
+        const char* abort_reason = nullptr;
+        if (n < 0) abort_reason = "serial port error";
+        else if (g_stop) abort_reason = "stop signal";
+        else if (now - last_packet > kLinkTimeoutNs) abort_reason = "no packets from the base";
+        else if (have_first && last.basic.bumper != 0) abort_reason = "bumper pressed";
+        else if (have_first && last.basic.over_current != 0) abort_reason = "motor over-current";
+        // Belt and braces: never run past the limits whatever the phase logic does.
+        else if (now - start >
+                 kListenNs + static_cast<core::TimeNs>(kMaxSeconds * core::kNsPerSec) + kSettleNs)
+            abort_reason = "hard time limit";
+        if (abort_reason != nullptr) {
+            stop_reason = abort_reason;
+            break;
+        }
+
+        switch (phase) {
+            case Phase::Listen:
+                if (now - phase_start >= kListenNs) {
+                    std::printf("base is talking: %.1f V, wheel drop L=%d R=%d, cliff=%d%d%d\n",
+                                last.basic.battery_decivolts / 10.0,
+                                (last.basic.wheel_drop & kobuki::wheel_drop::kLeft) ? 1 : 0,
+                                (last.basic.wheel_drop & kobuki::wheel_drop::kRight) ? 1 : 0,
+                                (last.basic.cliff & kobuki::cliff::kLeft) ? 1 : 0,
+                                (last.basic.cliff & kobuki::cliff::kCenter) ? 1 : 0,
+                                (last.basic.cliff & kobuki::cliff::kRight) ? 1 : 0);
+                    std::printf("moving: %s at %.3f m/s for %.1f s (tap the bumper to stop)\n",
+                                spin ? "spin" : (reverse ? "reverse" : "forward"), speed, seconds);
+                    std::fflush(stdout);
+                    if (!start_stop_guard(port)) {
+                        stop_reason = "could not start the stop guard";
+                        phase = Phase::Done;
+                        break;
+                    }
+                    first = last;  // measure wheel travel from here
+                    phase = Phase::Move;
+                    phase_start = now;
+                }
+                break;
+
+            case Phase::Move:
+                if (now - phase_start >= total_ns) {
+                    send(port, {});
+                    phase = Phase::Settle;
+                    phase_start = now;
+                } else if (packet) {
+                    const double k = profile(
+                        static_cast<double>(now - phase_start) / core::kNsPerSec, seconds);
+                    kobuki::BaseControl cmd = kobuki::to_base_control(v_peak * k, w_peak * k);
+                    // Last line of defence on the value that goes on the wire.
+                    const auto cap = static_cast<std::int16_t>(std::lround(kMaxSpeed * 1000.0));
+                    cmd.speed_mm_s = std::clamp<std::int16_t>(
+                        cmd.speed_mm_s, static_cast<std::int16_t>(-cap), cap);
+                    send(port, cmd);
+                    max_pwm = std::max({max_pwm, std::abs(last.basic.left_pwm),
+                                        std::abs(last.basic.right_pwm)});
+                    if (last.has_current) {
+                        max_current_10ma = std::max({max_current_10ma,
+                                                     static_cast<int>(last.current.left_10ma),
+                                                     static_cast<int>(last.current.right_10ma)});
+                    }
+                }
+                break;
+
+            case Phase::Settle:  // keep commanding zero while the wheels coast
+                if (packet) send(port, {});
+                if (now - phase_start >= kSettleNs) phase = Phase::Done;
+                break;
+
+            case Phase::Done:
+                break;
+        }
+    }
+
+    send_stop(port);  // always, whatever ended the loop
+
+    const int left = tick_delta(last.basic.left_encoder, first.basic.left_encoder);
+    const int right = tick_delta(last.basic.right_encoder, first.basic.right_encoder);
+    // Area under the speed profile: full speed for (seconds - one ramp).
+    const double expected_m = speed * (seconds - kRampSeconds);
+    std::printf("\n--- wheel test: %s ---\n", stop_reason);
+    std::printf("left wheel:  %+6d ticks = %+.3f m\n", left, left * kobuki::kMetersPerTick);
+    std::printf("right wheel: %+6d ticks = %+.3f m\n", right, right * kobuki::kMetersPerTick);
+    std::printf("expected about %.3f m per wheel for a full run%s\n", expected_m,
+                spin ? " (opposite signs for a spin)" : "");
+    std::printf("peak PWM %d, peak motor current %d mA, packets ok %llu, checksum errors %llu\n",
+                max_pwm, max_current_10ma * 10,
+                static_cast<unsigned long long>(parser.frames_ok()),
+                static_cast<unsigned long long>(parser.checksum_errors()));
+    std::fflush(stdout);
+    return std::string(stop_reason) == "finished" ? 0 : 1;
+}

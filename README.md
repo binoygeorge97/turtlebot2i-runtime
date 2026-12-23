@@ -118,6 +118,25 @@ packet period (host clock)   n=501      p50<= 19.990 ms  p99<= 20.280 ms  max= 2
 The first 324 bytes of such a capture are checked in as
 `tests/kobuki_capture.hpp`, and the unit tests decode them.
 
+## First motion: the wheel test
+
+Prop the robot up so both wheels are off the floor, then:
+
+```bash
+./build/kobuki_wheel_test --port /dev/ttyUSB0 --wheels-off-floor
+```
+
+It listens for 0.5 s, turns both wheels forward at 0.05 m/s for 2 s with
+0.5 s ramps, sends zero velocity, and prints how far each wheel turned
+(about 0.075 m each). `--spin` turns the wheels in opposite directions,
+`--reverse` flips the direction, and `--speed` / `--seconds` change the run
+within hard limits of 0.10 m/s and 5 s.
+
+It stops on Ctrl-C, a closed terminal or SSH session, a bumper press (tap
+the bumper to stop it by hand), motor over-current, 100 ms without a packet,
+and the time limit. A guard process sends the stop if the program itself is
+killed. All of this has been exercised against `fake_kobuki`.
+
 ## Run on the robot
 
 ```bash
