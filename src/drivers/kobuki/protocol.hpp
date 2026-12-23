@@ -20,6 +20,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace tb::kobuki {
@@ -90,6 +91,30 @@ inline constexpr std::uint8_t kLeft = 0x01;
 inline constexpr std::uint8_t kRight = 0x02;
 }  // namespace over_current
 
+namespace button {
+inline constexpr std::uint8_t kB0 = 0x01;
+inline constexpr std::uint8_t kB1 = 0x02;
+inline constexpr std::uint8_t kB2 = 0x04;
+}  // namespace button
+
+// The `charger` byte holds one of these values.
+namespace charger {
+inline constexpr std::uint8_t kDischarging = 0;
+inline constexpr std::uint8_t kDockingCharged = 2;
+inline constexpr std::uint8_t kDockingCharging = 6;
+inline constexpr std::uint8_t kAdapterCharged = 18;
+inline constexpr std::uint8_t kAdapterCharging = 22;
+}  // namespace charger
+
+namespace docking_ir {
+inline constexpr std::uint8_t kNearLeft = 0x01;
+inline constexpr std::uint8_t kNearCenter = 0x02;
+inline constexpr std::uint8_t kNearRight = 0x04;
+inline constexpr std::uint8_t kFarCenter = 0x08;
+inline constexpr std::uint8_t kFarLeft = 0x10;
+inline constexpr std::uint8_t kFarRight = 0x20;
+}  // namespace docking_ir
+
 // ---- Decoded feedback -------------------------------------------------------
 
 // Sub-payload 1, 15 bytes, sent every cycle.
@@ -114,10 +139,50 @@ struct Inertial {
     std::int16_t angle_rate_centideg = 0;  // 0.01 degree/s units
 };
 
-// Sub-payload 6, 4 bytes, sent every cycle.
+// Sub-payload 3, 3 bytes, sent every cycle. One byte per IR receiver; each
+// bit says which beam of the docking station that receiver can see.
+struct DockingIr {
+    std::uint8_t right = 0;   // docking_ir::k* bits
+    std::uint8_t center = 0;
+    std::uint8_t left = 0;
+};
+
+// Sub-payload 5, 6 bytes, sent every cycle. Raw 12-bit ADC readings of the
+// three cliff sensors (0..4095 for 0..3.3 V). Not linear in distance.
+struct CliffAdc {
+    std::uint16_t right = 0;
+    std::uint16_t center = 0;
+    std::uint16_t left = 0;
+};
+
+// Sub-payload 6, 2 bytes, sent every cycle. One byte per motor.
 struct MotorCurrent {
-    std::uint16_t left_10ma = 0;   // 10 mA units
-    std::uint16_t right_10ma = 0;
+    std::uint8_t left_10ma = 0;   // 10 mA units
+    std::uint8_t right_10ma = 0;
+};
+
+// Sub-payload 13, 2 + 6N bytes. The base batches N raw 3-axis gyro samples
+// per packet (2 or 3 seen on this robot). It is not in every stream: a
+// listen-only capture on 2026-12-23 had none.
+struct GyroSample {
+    std::int16_t x = 0;  // raw sensor axes, kGyroDegPerSecPerDigit each
+    std::int16_t y = 0;
+    std::int16_t z = 0;
+};
+
+inline constexpr std::size_t kMaxGyroSamples = 8;
+inline constexpr double kGyroDegPerSecPerDigit = 0.00875;
+
+struct RawGyro {
+    std::uint8_t frame_id = 0;      // counts up, wraps at 255
+    std::uint8_t sample_count = 0;  // valid entries in `samples`
+    std::array<GyroSample, kMaxGyroSamples> samples{};
+};
+
+// Sub-payload 16, 16 bytes, sent every cycle. The expansion port's inputs.
+struct GeneralPurposeInput {
+    std::uint16_t digital = 0;              // bit n = digital input channel n
+    std::array<std::uint16_t, 4> analog{};  // 12-bit ADC, 0..4095 for 0..3.3 V
 };
 
 // Everything we care about from one feedback packet. `has_*` says whether
@@ -126,13 +191,26 @@ struct Feedback {
     bool has_basic = false;
     BasicSensorData basic{};
 
+    bool has_docking_ir = false;
+    DockingIr docking_ir{};
+
     bool has_inertial = false;
     Inertial inertial{};
+
+    bool has_cliff_adc = false;
+    CliffAdc cliff_adc{};
 
     bool has_current = false;
     MotorCurrent current{};
 
-    std::uint8_t unknown_subpayloads = 0;  // present but not decoded
+    bool has_raw_gyro = false;
+    RawGyro raw_gyro{};
+
+    bool has_gpio = false;
+    GeneralPurposeInput gpio{};
+
+    std::uint8_t unknown_subpayloads = 0;   // id we do not decode
+    std::uint8_t bad_size_subpayloads = 0;  // known id, unexpected size
 };
 
 // ---- Commands ---------------------------------------------------------------

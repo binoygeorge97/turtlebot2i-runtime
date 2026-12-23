@@ -27,7 +27,12 @@ public:
     // Opens `path` at 115200 baud, raw mode. Also asks the FTDI driver for
     // low-latency mode; that part is best-effort (a pseudo terminal has no
     // such setting).
-    core::Status open(const std::string& path);
+    //
+    // Access::ReadOnly opens the device without write permission, so a
+    // listen-only tool cannot send the base anything even by mistake;
+    // write_all() then fails.
+    enum class Access { ReadWrite, ReadOnly };
+    core::Status open(const std::string& path, Access access = Access::ReadWrite);
     void close();
     bool is_open() const noexcept { return fd_ >= 0; }
 

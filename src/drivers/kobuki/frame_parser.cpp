@@ -97,31 +97,78 @@ Feedback decode_feedback(std::span<const std::uint8_t> payload) noexcept {
             break;  // truncated sub-payload: stop, keep what we have
         }
 
+        // Sizes below are the ones in the Kobuki protocol document, checked
+        // against bytes captured from this robot (tests/kobuki_capture.hpp).
+        // A known id with any other size is counted and skipped, never
+        // half-decoded.
+        bool size_ok = true;
         switch (id) {
             case FeedbackId::BasicSensorData:
-                if (size >= 15) {
+                if ((size_ok = (size == 15))) {
                     fb.basic = decode_basic(data);
                     fb.has_basic = true;
                 }
                 break;
+            case FeedbackId::DockingIr:
+                if ((size_ok = (size == 3))) {
+                    fb.docking_ir = {.right = data[0], .center = data[1], .left = data[2]};
+                    fb.has_docking_ir = true;
+                }
+                break;
             case FeedbackId::Inertial:
-                if (size >= 4) {
+                if ((size_ok = (size == 7))) {  // angle, rate, 3 unused bytes
                     fb.inertial.angle_centideg = read_i16(data + 0);
                     fb.inertial.angle_rate_centideg = read_i16(data + 2);
                     fb.has_inertial = true;
                 }
                 break;
+            case FeedbackId::Cliff:
+                if ((size_ok = (size == 6))) {
+                    fb.cliff_adc = {.right = read_u16(data + 0),
+                                    .center = read_u16(data + 2),
+                                    .left = read_u16(data + 4)};
+                    fb.has_cliff_adc = true;
+                }
+                break;
             case FeedbackId::Current:
-                if (size >= 4) {
-                    fb.current.left_10ma = read_u16(data + 0);
-                    fb.current.right_10ma = read_u16(data + 2);
+                if ((size_ok = (size == 2))) {
+                    fb.current = {.left_10ma = data[0], .right_10ma = data[1]};
                     fb.has_current = true;
                 }
                 break;
+            case FeedbackId::RawGyro:
+                // [frame id][3N][N samples of x, y, z as int16]
+                if ((size_ok = (size >= 2 && (size - 2) % 6 == 0 &&
+                                data[1] == (size - 2) / 2))) {
+                    const std::size_t n = (size - 2) / 6;
+                    fb.raw_gyro.frame_id = data[0];
+                    fb.raw_gyro.sample_count =
+                        static_cast<std::uint8_t>(n < kMaxGyroSamples ? n : kMaxGyroSamples);
+                    for (std::size_t k = 0; k < fb.raw_gyro.sample_count; ++k) {
+                        const std::uint8_t* s = data + 2 + 6 * k;
+                        fb.raw_gyro.samples[k] = {.x = read_i16(s + 0),
+                                                  .y = read_i16(s + 2),
+                                                  .z = read_i16(s + 4)};
+                    }
+                    fb.has_raw_gyro = true;
+                }
+                break;
+            case FeedbackId::GeneralPurposeInput:
+                if ((size_ok = (size == 16))) {  // digital, 4 analog, 3 unused words
+                    fb.gpio.digital = read_u16(data + 0);
+                    for (std::size_t k = 0; k < fb.gpio.analog.size(); ++k) {
+                        fb.gpio.analog[k] = read_u16(data + 2 + 2 * k);
+                    }
+                    fb.has_gpio = true;
+                }
+                break;
             default:
-                // Cliff ADC, raw gyro, GPIO, ...: not needed for phase 1.
+                // Version, UDID and controller replies: only sent on request.
                 ++fb.unknown_subpayloads;
                 break;
+        }
+        if (!size_ok) {
+            ++fb.bad_size_subpayloads;
         }
         i += 2 + size;
     }
