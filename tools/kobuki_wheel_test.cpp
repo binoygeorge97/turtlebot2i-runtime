@@ -5,6 +5,11 @@
 //
 //   kobuki_wheel_test --port /dev/ttyUSB0 --wheels-off-floor
 //                     [--speed 0.05] [--seconds 2] [--spin] [--reverse]
+//                     [--log FILE]
+//
+// --log FILE writes one CSV row per feedback packet during the run: what
+// was commanded and what the encoders and PWM said. Rows are kept in a
+// fixed buffer and written after the wheels have stopped.
 //
 // What it does, in order:
 //   1. Listens for 0.5 s without sending anything, and refuses to continue
@@ -109,10 +114,24 @@ double profile(double t, double total) {
     return std::min({1.0, t / kRampSeconds, (total - t) / kRampSeconds});
 }
 
+// One row of the optional per-packet log.
+struct LogRow {
+    double t_s;                 // host time since motion started
+    std::uint16_t base_ms;      // the base's own timestamp
+    std::int16_t cmd_speed_mm_s;
+    std::int16_t cmd_radius_mm;
+    std::uint16_t left_encoder;
+    std::uint16_t right_encoder;
+    std::int8_t left_pwm;
+    std::int8_t right_pwm;
+};
+// Listen-free part of a run is at most 5 s + 0.5 s settle = 275 packets.
+constexpr std::size_t kMaxLogRows = 512;
+
 [[noreturn]] void usage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s --port PATH --wheels-off-floor [--speed M_PER_S] "
-                 "[--seconds N] [--spin] [--reverse]\n"
+                 "[--seconds N] [--spin] [--reverse] [--log FILE]\n"
                  "  speed is capped at %.2f m/s, seconds at %.0f\n",
                  argv0, kMaxSpeed, kMaxSeconds);
     std::exit(2);
@@ -122,6 +141,7 @@ double profile(double t, double total) {
 
 int main(int argc, char** argv) {
     std::string port_path;
+    std::string log_path;
     bool confirmed = false;
     bool spin = false;
     bool reverse = false;
@@ -135,6 +155,7 @@ int main(int argc, char** argv) {
         else if (arg == "--seconds" && i + 1 < argc) seconds = std::atof(argv[++i]);
         else if (arg == "--spin") spin = true;
         else if (arg == "--reverse") reverse = true;
+        else if (arg == "--log" && i + 1 < argc) log_path = argv[++i];
         else usage(argv[0]);
     }
     if (port_path.empty()) usage(argv[0]);
@@ -181,6 +202,10 @@ int main(int argc, char** argv) {
     int max_pwm = 0;
     int max_current_10ma = 0;
     const char* stop_reason = "finished";
+    static std::array<LogRow, kMaxLogRows> log_rows;
+    std::size_t log_count = 0;
+    core::TimeNs move_start = 0;
+    kobuki::BaseControl last_cmd{};
 
     enum class Phase { Listen, Move, Settle, Done };
     Phase phase = Phase::Listen;
@@ -226,6 +251,19 @@ int main(int argc, char** argv) {
             break;
         }
 
+        // Log what the base reported in this packet next to the command that
+        // was in force when it was produced (the one sent a packet earlier).
+        if (packet && phase != Phase::Listen && log_count < log_rows.size()) {
+            log_rows[log_count++] = {static_cast<double>(now - move_start) / core::kNsPerSec,
+                                     last.basic.timestamp_ms,
+                                     last_cmd.speed_mm_s,
+                                     last_cmd.radius_mm,
+                                     last.basic.left_encoder,
+                                     last.basic.right_encoder,
+                                     last.basic.left_pwm,
+                                     last.basic.right_pwm};
+        }
+
         switch (phase) {
             case Phase::Listen:
                 if (now - phase_start >= kListenNs) {
@@ -247,12 +285,14 @@ int main(int argc, char** argv) {
                     first = last;  // measure wheel travel from here
                     phase = Phase::Move;
                     phase_start = now;
+                    move_start = now;
                 }
                 break;
 
             case Phase::Move:
                 if (now - phase_start >= total_ns) {
                     send(port, {});
+                    last_cmd = {};
                     phase = Phase::Settle;
                     phase_start = now;
                 } else if (packet) {
@@ -264,6 +304,7 @@ int main(int argc, char** argv) {
                     cmd.speed_mm_s = std::clamp<std::int16_t>(
                         cmd.speed_mm_s, static_cast<std::int16_t>(-cap), cap);
                     send(port, cmd);
+                    last_cmd = cmd;
                     max_pwm = std::max({max_pwm, std::abs(last.basic.left_pwm),
                                         std::abs(last.basic.right_pwm)});
                     if (last.has_current) {
@@ -299,6 +340,22 @@ int main(int argc, char** argv) {
                 max_pwm, max_current_10ma * 10,
                 static_cast<unsigned long long>(parser.frames_ok()),
                 static_cast<unsigned long long>(parser.checksum_errors()));
+    if (!log_path.empty()) {
+        if (std::FILE* f = std::fopen(log_path.c_str(), "w")) {
+            std::fprintf(f, "t_s,base_ms,cmd_speed_mm_s,cmd_radius_mm,left_encoder,"
+                            "right_encoder,left_pwm,right_pwm\n");
+            for (std::size_t i = 0; i < log_count; ++i) {
+                const LogRow& r = log_rows[i];
+                std::fprintf(f, "%.4f,%u,%d,%d,%u,%u,%d,%d\n", r.t_s, r.base_ms,
+                             r.cmd_speed_mm_s, r.cmd_radius_mm, r.left_encoder,
+                             r.right_encoder, r.left_pwm, r.right_pwm);
+            }
+            std::fclose(f);
+            std::printf("wrote %zu rows to %s\n", log_count, log_path.c_str());
+        } else {
+            std::perror(log_path.c_str());
+        }
+    }
     std::fflush(stdout);
     return std::string(stop_reason) == "finished" ? 0 : 1;
 }
