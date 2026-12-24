@@ -73,6 +73,11 @@ add_library(tb_mapping
   src/mapping/occupancy_grid.cpp)
 target_link_libraries(tb_mapping PUBLIC tb_core)
 
+# recording: writes a drive to disk for training (see docs/recording.md)
+add_library(tb_recording
+  src/recording/recording_writer.cpp)
+target_link_libraries(tb_recording PUBLIC tb_telemetry)
+
 # ---------------------------------------------------------------------------
 # Programs
 # ---------------------------------------------------------------------------
@@ -110,6 +115,11 @@ add_executable(kobuki_drive_cmd tools/kobuki_drive_cmd.cpp)
 add_executable(viewer_bridge tools/viewer_bridge.cpp)
 target_link_libraries(viewer_bridge PRIVATE tb_telemetry tb_mapping)
 
+# Saves camera frames, depth, wheel data and speed commands from the
+# shared-memory topics to disk, for training. See docs/recording.md
+add_executable(drive_recorder tools/drive_recorder.cpp)
+target_link_libraries(drive_recorder PRIVATE tb_recording)
+
 # A pretend robot and camera publishing the same topics, for trying the viewer
 add_executable(telemetry_sim tools/telemetry_sim.cpp)
 target_link_libraries(telemetry_sim PRIVATE tb_telemetry)
@@ -127,6 +137,8 @@ add_executable(unit_tests
   tests/test_motion.cpp
   tests/test_clearance.cpp
   tests/test_telemetry.cpp
-  tests/test_mapping.cpp)
-target_link_libraries(unit_tests PRIVATE tb_control tb_telemetry tb_mapping)
+  tests/test_mapping.cpp
+  tests/test_shm_history.cpp
+  tests/test_recording.cpp)
+target_link_libraries(unit_tests PRIVATE tb_control tb_telemetry tb_mapping tb_recording)
 add_test(NAME unit_tests COMMAND unit_tests)

@@ -49,13 +49,17 @@ src/
 │
 ├── telemetry/             Letting other processes watch the robot
 │   ├── shm_topic.hpp        newest value in shared memory: one writer, many readers
-│   ├── base_publisher.hpp   drive program -> /tb_base   (pose, speeds, faults)
+│   ├── shm_history.hpp      the last N values, for readers that must see every one
+│   ├── base_publisher.hpp   drive program -> /tb_base, /tb_base_log (pose, speeds, faults)
 │   ├── camera_publisher.hpp Astra watcher -> /tb_depth, /tb_colour
 │   └── jpeg_encoder.*, web_server.*   what the viewer bridge needs
 │
 ├── mapping/               Building the global map
 │   ├── depth_scan.*         depth image -> nearest obstacle per direction
 │   └── occupancy_grid.*     scans + pose -> free / occupied / unknown cells
+│
+├── recording/             Saving drives for training
+│   └── recording_writer.*   pictures, depth, wheel data and commands -> files
 │
 ├── sim/base_model.hpp     a pretend Kobuki with the real one's faults
 │
@@ -67,6 +71,8 @@ src/
 
 tools/viewer_bridge.cpp    serves the live viewer (docs/viewer.md)
 tools/telemetry_sim.cpp    a pretend robot and camera for trying the viewer
+tools/drive_recorder.cpp   records drives for training (docs/recording.md)
+python/tb_recording.py     reads a recording in Python (Kaggle, Colab)
 viewer/                    the viewer's web page (runs in a browser on the laptop)
 tools/fake_kobuki.cpp      a simulated Kobuki on a pseudo terminal
 tools/kobuki_drive.cpp     the long-running drive program (moves on request)

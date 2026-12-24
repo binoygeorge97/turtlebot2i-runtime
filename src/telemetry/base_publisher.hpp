@@ -10,14 +10,18 @@
 //   telemetry.publish(base_state, drive_status);   // or this, with what it is doing
 //
 // publish() is safe on the real-time thread: it works out the robot's
-// position (PoseIntegrator) and copies about 100 bytes into shared memory.
-// No system call, no lock, no allocation. If open() failed it does nothing.
+// position (PoseIntegrator) and copies the sample (about 200 bytes) into
+// shared memory twice: once as "the newest" for the viewer (/tb_base), once
+// into a short history for the recorder (/tb_base_log), which must see every
+// tick. No system call, no lock, no allocation. If open() failed it does
+// nothing.
 
 #pragma once
 
 #include "control/drive_status.hpp"
 #include "control/messages.hpp"
 #include "telemetry/pose_integrator.hpp"
+#include "telemetry/shm_history.hpp"
 #include "telemetry/shm_topic.hpp"
 #include "telemetry/topics.hpp"
 
@@ -83,12 +87,16 @@ inline void add_drive_status(BaseSample& s, const control::DriveStatus& status) 
 class BasePublisher {
 public:
     bool open(const char* prefix = "tb") noexcept {
-        return writer_.open(TopicName(prefix, "base").c_str());
+        const bool newest_ok = writer_.open(TopicName(prefix, "base").c_str());
+        const bool history_ok = history_.open(TopicName(prefix, "base_log").c_str());
+        return newest_ok && history_ok;
     }
 
     void publish(const control::BaseState& state) noexcept {
         advance(state);
-        writer_.store(to_sample(state, pose_));
+        const BaseSample sample = to_sample(state, pose_);
+        writer_.store(sample);
+        history_.push(sample);
     }
 
     void publish(const control::BaseState& state, const control::DriveStatus& status) noexcept {
@@ -96,6 +104,7 @@ public:
         BaseSample sample = to_sample(state, pose_);
         add_drive_status(sample, status);
         writer_.store(sample);
+        history_.push(sample);
     }
 
     const PoseIntegrator& pose() const noexcept { return pose_; }
@@ -112,6 +121,7 @@ private:
     }
 
     ShmWriter<BaseSample> writer_;
+    ShmHistoryWriter<BaseSample, kBaseHistory> history_;
     PoseIntegrator pose_;
 };
 
