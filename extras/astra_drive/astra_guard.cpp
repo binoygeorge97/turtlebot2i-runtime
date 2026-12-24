@@ -46,11 +46,16 @@
 //               [--stop-distance 0.80] [--max-height 0.60]
 //               [--side-width 0.75] [--side-range 1.20]
 //               [--camera-height 0.34] [--camera-tilt-down 6.5] [--propped]
+//               [--no-colour]
 //
 // --camera-height and --camera-tilt-down say where the floor has to be, as
 // measured with the robot on the floor; a fit within 5 cm and 4 degrees of
 // them is accepted. --propped is for the robot standing on a prop with its
 // wheels in the air: the floor may then be 0.25 to 0.60 m below the camera.
+// --no-colour leaves the colour stream off (snapshots are then depth only).
+//
+// Every 30 s it prints how much processor time it used, split into this
+// file's own loop and the camera library's threads.
 //
 // All the decisions (floor fit and its checks, strip and side readings,
 // camera-moved, finding the floor again) are in the runtime,
@@ -72,6 +77,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -116,6 +122,7 @@ int main(int argc, char** argv) {
     double camera_height = 0.34;
     double camera_tilt_down = 6.5;
     bool propped = false;
+    bool want_colour = true;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
@@ -128,11 +135,12 @@ int main(int argc, char** argv) {
         else if (arg == "--camera-height" && i + 1 < argc) camera_height = std::atof(argv[++i]);
         else if (arg == "--camera-tilt-down" && i + 1 < argc) camera_tilt_down = std::atof(argv[++i]);
         else if (arg == "--propped") propped = true;
+        else if (arg == "--no-colour") want_colour = false;
         else {
             std::fprintf(stderr, "usage: %s [--port N] [--out DIR] [--half-width M] "
                                  "[--stop-distance M] [--max-height M] [--side-width M] "
                                  "[--side-range M] [--camera-height M] "
-                                 "[--camera-tilt-down DEG] [--propped]\n", argv[0]);
+                                 "[--camera-tilt-down DEG] [--propped] [--no-colour]\n", argv[0]);
             return 2;
         }
     }
@@ -142,7 +150,7 @@ int main(int argc, char** argv) {
     config.zones.side_width_m = side_width;
     config.zones.side_range_m = side_range;
     config.stop_distance_m = stop_distance;
-    config.limits = propped ? perception::FloorLimits::propped()
+    config.limits = propped ? perception::FloorLimits::propped(camera_height, camera_tilt_down)
                             : perception::FloorLimits::mounted(camera_height, camera_tilt_down);
     perception::ClearanceWatcher watcher(config);
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -196,12 +204,13 @@ int main(int argc, char** argv) {
     }
     bool have_colour = false;
     mode.setPixelFormat(PIXEL_FORMAT_RGB888);
-    if (colour_stream.create(device, SENSOR_COLOR) == STATUS_OK &&
+    if (want_colour && colour_stream.create(device, SENSOR_COLOR) == STATUS_OK &&
         colour_stream.setVideoMode(mode) == STATUS_OK) {
         colour_stream.setMirroringEnabled(false);
         have_colour = colour_stream.start() == STATUS_OK;
     }
-    std::printf("depth streaming; colour %s\n", have_colour ? "streaming" : "NOT available");
+    std::printf("depth streaming; colour %s\n",
+                have_colour ? "streaming" : want_colour ? "NOT available" : "not asked for");
 
     std::vector<std::uint16_t> depth(kW * kH);
     std::vector<std::uint8_t> colour;
@@ -236,6 +245,18 @@ int main(int argc, char** argv) {
         // start-up and again each time the floor is found again.
     };
 
+    // Processor time: this thread's (the loop below) and the whole program's
+    // (which adds the camera library's threads).
+    auto cpu_seconds = [](clockid_t which) {
+        timespec t{};
+        ::clock_gettime(which, &t);
+        return static_cast<double>(t.tv_sec) + 1e-9 * static_cast<double>(t.tv_nsec);
+    };
+    auto load_from = clock::now();
+    double load_own = cpu_seconds(CLOCK_THREAD_CPUTIME_ID);
+    double load_all = cpu_seconds(CLOCK_PROCESS_CPUTIME_ID);
+    int load_frames = 0;
+
     VideoStream* streams[2] = {&depth_stream, &colour_stream};
     const int stream_count = have_colour ? 2 : 1;
     auto last_depth_time = clock::now();
@@ -247,6 +268,21 @@ int main(int argc, char** argv) {
         const auto now = clock::now();
         if (std::chrono::duration<double>(now - last_depth_time).count() > 0.2) {
             send_status(false, 4, 0);  // depth has gone quiet
+        }
+        if (const double wall = std::chrono::duration<double>(now - load_from).count();
+            wall >= 30.0) {
+            const double own = cpu_seconds(CLOCK_THREAD_CPUTIME_ID);
+            const double all = cpu_seconds(CLOCK_PROCESS_CPUTIME_ID);
+            std::printf("processor: %.0f%% of one core over the last %.0f s (%.1f depth frames a "
+                        "second): %.0f%% in this program's own loop, %.0f%% in the camera "
+                        "library's threads\n",
+                        100.0 * (all - load_all) / wall, wall, load_frames / wall,
+                        100.0 * (own - load_own) / wall,
+                        100.0 * ((all - load_all) - (own - load_own)) / wall);
+            load_from = now;
+            load_own = own;
+            load_all = all;
+            load_frames = 0;
         }
         if (st != STATUS_OK) continue;
 
@@ -268,6 +304,7 @@ int main(int argc, char** argv) {
         std::memcpy(depth.data(), frame.getData(), depth.size() * 2);
         // TELEMETRY HOOK (depth): `depth` holds the new 640x480 frame, in mm.
         last_depth_time = now;
+        ++load_frames;
 
         if (g_snapshot) {
             g_snapshot = 0;

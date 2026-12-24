@@ -30,9 +30,11 @@
 # before putting the robot down or picking it up, and "start" again.
 #
 # The watcher only starts if it finds the floor where it has to be for the
-# camera's mounting (0.34 m below it, 6.5 degrees down; on a prop anything
-# from 0.25 to 0.60 m). If the camera is re-mounted, add --camera-height and
-# --camera-tilt-down to the astra_guard line below.
+# camera's mounting, within 5 cm and 4 degrees (looser on a prop). If the
+# camera is re-mounted, measure it and change these two, or give them for one
+# session: CAM_TILT=12 drive.sh start
+CAM_HEIGHT=${CAM_HEIGHT:-0.34}   # metres from the floor to the Astra's lens
+CAM_TILT=${CAM_TILT:-4.4}        # degrees the Astra points below level (re-set 2026-12-24)
 B=~/turtlebot2i-runtime-wip/build
 G=~/orbbec-openni/guard
 D=~/tools/drive
@@ -62,7 +64,7 @@ case "$1" in
       cd $G || exit 1
       # On a prop the floor is further from the camera than it can be on the floor.
       PROPPED=; [ "$WHERE" = up ] && PROPPED=--propped
-      setsid nohup ./astra_guard --out $G --port $PORT $PROPPED > $D/guard.log 2>&1 < /dev/null &
+      setsid nohup ./astra_guard --out $G --port $PORT --camera-height $CAM_HEIGHT --camera-tilt-down $CAM_TILT $PROPPED > $D/guard.log 2>&1 < /dev/null &
       sleep 5
     fi
     grep -E -A2 "floor found|watching|CANNOT" $D/guard.log | head -8; tail -1 $D/guard.log

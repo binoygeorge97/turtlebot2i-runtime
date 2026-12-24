@@ -155,7 +155,7 @@ wworld() {  # wworld "scene lines" "watcher options" "fake options" "drive optio
       --stop-file $W/stop --armed-file $W/armed $4 > $W/drive.out 2>&1 & DR=$!
   sleep 2.2
 }
-wlog() { grep -vE "^(CLEAR|BLOCKED|BLIND|MOVED|EMPTY|depth streaming)" $W/guard.out | sed 's/^/  watcher: /'; }
+wlog() { grep -vE "^(CLEAR|BLOCKED|BLIND|MOVED|EMPTY|depth streaming|processor:)" $W/guard.out | sed 's/^/  watcher: /'; }
 wlast() { sleep 1.1; echo "  watcher: $(tail -1 $W/guard.out)"; }  # it reports once a second
 
 watcher() {
@@ -193,6 +193,17 @@ watcher() {
   title "watcher h: the robot has turned to face a platform 8 cm high that fills its view"
   wworld "240 $FLOORCAM\n9000 $FLOORCAM -2 2 0.3 4 0.08\n" "" "$FLOOR" "--on-floor"
   c fwd 0.05; sleep 8; c fwd 0.05; wlog | tail -4; end
+
+  title "watcher i: the camera re-mounted 10 degrees further down, and the watcher told so; a box appears"
+  wworld "240 0.34 16.5
+9000 0.34 16.5 -0.15 0.15 0.70 0.90 0.30
+" "--camera-tilt-down 16.5" "$FLOOR" "--on-floor"
+  c fwd 0.10; sleep 4; c fwd 0.10; wlog; end
+
+  title "watcher j: the same camera, but the watcher still told the old mounting"
+  wworld "9000 0.34 16.5
+" "" "$FLOOR" "--on-floor"
+  wlog; c fwd 0.10; end
 }
 
 case "$1" in

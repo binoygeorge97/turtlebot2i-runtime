@@ -92,13 +92,28 @@ struct Plane {
 // there is too little floor in view.
 // `points_seen`, if given, gets the number of points the fit started from, so
 // the caller can tell how much of the lower image the plane explains.
+// The first image row of the floor fit: the row where the floor lies about
+// 1 m ahead for a camera mounted at this height and tilt, so the fit looks
+// at near floor whatever the tilt. Never fewer than the lowest 110 rows,
+// which is exactly what the mounting of 0.34 m and 6.5 degrees gives.
+inline int floor_fit_first_row(double camera_height_m, double tilt_down_deg) noexcept {
+    constexpr double kFitRangeM = 1.0;
+    const double tilt = tilt_down_deg * 3.14159265358979323846 / 180.0;
+    // A floor point at depth z is seen at image row v, where
+    // camera height = z * ((v - cy) / f * cos(tilt) + sin(tilt)).
+    const double ry = (camera_height_m / kFitRangeM - std::sin(tilt)) / std::cos(tilt);
+    const int row = static_cast<int>(std::lround((kDepthHeight / 2 - 0.5) + ry * kDepthFocalPx));
+    return std::clamp(row - row % kDepthStep, 0, kDepthHeight - 110);
+}
+
 inline bool fit_floor(const std::uint16_t* depth, Plane& out, int& points_used,
-                      double& residual_m, int* points_seen = nullptr) {
+                      double& residual_m, int* points_seen = nullptr,
+                      int first_row = kDepthHeight - 110) {
     struct P {
         double x, y, z;
     };
     std::vector<P> pts;
-    for (int v = kDepthHeight - 110; v < kDepthHeight; v += kDepthStep) {
+    for (int v = first_row; v < kDepthHeight; v += kDepthStep) {
         for (int u = 0; u < kDepthWidth; u += kDepthStep) {
             const std::uint16_t mm = depth[v * kDepthWidth + u];
             if (mm == 0 || mm > 2500) continue;
@@ -258,6 +273,10 @@ struct FloorLimits {
     double height_spread_max_m = 0.05;
     int frames = 20;        // frames per calibration
     int min_patch = 150;    // watched floor pixels needed in the strip
+    // The mounting itself. It decides which image rows the floor is fitted
+    // from (floor_fit_first_row).
+    double nominal_height_m = 0.34;
+    double nominal_tilt_down_deg = 6.5;
 
     // The mounting given by its height and tilt, each with a margin.
     static FloorLimits mounted(double height_m, double tilt_down_deg, double height_margin_m = 0.05,
@@ -267,15 +286,21 @@ struct FloorLimits {
         l.height_max_m = height_m + height_margin_m;
         l.tilt_down_min_deg = tilt_down_deg - tilt_margin_deg;
         l.tilt_down_max_deg = tilt_down_deg + tilt_margin_deg;
+        l.nominal_height_m = height_m;
+        l.nominal_tilt_down_deg = tilt_down_deg;
         return l;
     }
-    // Wheels in the air on a prop up to about 25 cm high.
-    static FloorLimits propped() noexcept {
+    // Wheels in the air on a prop up to about 25 cm high, which may also
+    // lean the robot: for the mounting of 0.34 m and 6.5 degrees, 0.25 to
+    // 0.60 m and 2 to 20 degrees.
+    static FloorLimits propped(double height_m = 0.34, double tilt_down_deg = 6.5) noexcept {
         FloorLimits l;
-        l.height_min_m = 0.25;
-        l.height_max_m = 0.60;
-        l.tilt_down_min_deg = 2.0;
-        l.tilt_down_max_deg = 20.0;
+        l.height_min_m = height_m - 0.09;
+        l.height_max_m = height_m + 0.26;
+        l.tilt_down_min_deg = tilt_down_deg - 4.5;
+        l.tilt_down_max_deg = tilt_down_deg + 13.5;
+        l.nominal_height_m = height_m;
+        l.nominal_tilt_down_deg = tilt_down_deg;
         return l;
     }
 };
@@ -492,7 +517,9 @@ private:
         int used = 0;
         int seen = 0;
         double residual = 0.0;
-        if (!fit_floor(depth, p, used, residual, &seen)) {
+        const int first_row =
+            floor_fit_first_row(limits.nominal_height_m, limits.nominal_tilt_down_deg);
+        if (!fit_floor(depth, p, used, residual, &seen, first_row)) {
             cal_reject_ = "too little of the lower image has a depth reading";
         } else if (residual >= limits.residual_max_m) {
             cal_reject_ = "the lower image is not flat";

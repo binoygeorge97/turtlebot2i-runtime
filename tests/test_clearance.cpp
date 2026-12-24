@@ -439,3 +439,48 @@ TEST(box_or_wall_in_the_strip_is_an_obstacle_not_a_camera_move) {
         CHECK_EQ(rig.watcher.watched_pixels(), watched);  // nothing was re-fitted
     }
 }
+
+TEST(floor_fit_rows_follow_the_mounting) {
+    // The mounting the robot has had so far: the lowest 110 rows, as before.
+    CHECK_EQ(floor_fit_first_row(0.34, 6.5), kDepthHeight - 110);
+    // Tilted further down, the near floor is higher in the image, and the
+    // lowest rows are nearer than the camera can measure.
+    CHECK(floor_fit_first_row(0.34, 16.5) < 290);
+    CHECK(floor_fit_first_row(0.34, 16.5) > 250);
+    // Never fewer rows than before.
+    CHECK_EQ(floor_fit_first_row(0.34, 0.0), kDepthHeight - 110);
+}
+
+TEST(watcher_works_with_the_camera_tilted_further_down) {
+    // The camera re-mounted 10 degrees further down, and the watcher told so.
+    WatcherConfig config;
+    config.limits = FloorLimits::mounted(0.34, 16.5);
+    {
+        WatcherRig rig(config);
+        rig.show(draw({}, 0.34, 16.5), 60);
+        CHECK(rig.saw(WatcherEvent::FloorFound));
+        CHECK(rig.last.clear);
+        CHECK(std::abs(rig.watcher.floor().camera_height_m() - 0.34) < 0.005);
+        CHECK(std::abs(-rig.watcher.floor().tilt_up_deg() - 16.5) < 0.3);
+        CHECK(rig.watcher.watched_pixels() > 5000);
+        rig.show(draw({{-0.10, 0.10, 0.70, 0.90, 0.20}}, 0.34, 16.5), 30);
+        CHECK(!rig.last.clear && rig.last.reason == reason::kObstacleAhead);
+        CHECK(rig.last.seen.nearest_mm >= 600 && rig.last.seen.nearest_mm <= 700);
+        rig.show(draw({{-0.40, -0.33, 0.90, 1.00, 0.30}}, 0.34, 16.5), 30);
+        CHECK(rig.last.clear);
+        CHECK(rig.last.seen.left_mm >= 300 && rig.last.seen.left_mm <= 330);
+    }
+    // Not told: it does not start, on the floor or anywhere.
+    {
+        WatcherRig rig;
+        rig.show(draw({}, 0.34, 16.5), 60);
+        CHECK(rig.saw(WatcherEvent::CannotStart));
+        CHECK(!rig.last.clear);
+    }
+    // Told of the new mounting, a camera still at the old one does not start either.
+    {
+        WatcherRig rig(config);
+        rig.show(draw({}, 0.34, 6.5), 60);
+        CHECK(rig.saw(WatcherEvent::CannotStart));
+    }
+}
