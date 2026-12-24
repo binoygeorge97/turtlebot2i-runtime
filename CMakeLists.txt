@@ -92,6 +92,10 @@ target_link_libraries(kobuki_drive PRIVATE tb_control)
 # that can talk to the robot.
 add_executable(kobuki_drive_cmd tools/kobuki_drive_cmd.cpp)
 
+# Replays recorded depth frames through the obstacle watcher's decision.
+add_executable(watcher_replay tools/watcher_replay.cpp)
+target_include_directories(watcher_replay PRIVATE src)
+
 # ---------------------------------------------------------------------------
 # Tests:  ctest --output-on-failure   (or run ./unit_tests directly)
 # ---------------------------------------------------------------------------

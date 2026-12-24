@@ -58,6 +58,7 @@ src/
 tools/fake_kobuki.cpp      a simulated Kobuki on a pseudo terminal
 tools/kobuki_drive.cpp     the long-running drive program (moves on request)
 tools/kobuki_drive_cmd.cpp sends it one request and prints the answer
+tools/watcher_replay.cpp   runs the obstacle watcher's decision over recorded depth
 tools/kobuki_wheel_test.cpp  one timed wheel run, for first tests and measuring
 tools/kobuki_monitor.cpp   listen-only check of the base
 extras/astra_drive/        Astra obstacle watcher and drive script (needs
