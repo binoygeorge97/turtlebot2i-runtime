@@ -21,6 +21,7 @@ frame. Any other depth source could send the same message.
 | `astra_png.py`, `astra_floor.py`, `side_gap.py` | Turn a snapshot into a picture, analyse the floor fit, and print the room on each side of the path. Python standard library only. |
 | `drive.sh` | Starts the watcher and the long-running drive program (`kobuki_drive`), then asks it for moves: `start`, `look`, `fwd CM`, `go CM`, `left DEG`, `right DEG`, `stop`, `status`, `release`, `lock`, `end`. Moves need the watcher clear, no stop file, an explicit release since boot, and no safety stop waiting to be cleared. 60 s motion budget per start. |
 | `drive_sim.sh`, `fake_watcher.py` | Tests of `kobuki_drive` against `fake_kobuki`, with no robot and no camera: the floor drive's path, small turns, steps run together, and every stop and lock. `B=path/to/build drive_sim.sh`. |
+| `manual_sim.sh`, `hold_vel.py` | The same for steering by hand (`vel` requests, docs/teleop.md): `hold_vel.py` plays a person holding a key. Driving, silence, refusals, every stop and lock. `B=path/to/build manual_sim.sh`. |
 | `step_sim.sh`, `closed_loop_sim.sh` | The earlier tests of the single-move tool, `kobuki_wheel_test`. |
 
 What the side reading cannot do: the Astra sees about 58 degrees and nothing

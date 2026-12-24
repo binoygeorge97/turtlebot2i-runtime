@@ -9,6 +9,9 @@
 //   kobuki_drive_cmd --no-wait fwd 0.20   returns as soon as it is accepted, so
 //                                         the next one can be sent to keep rolling
 //   kobuki_drive_cmd stop | status | clear | quit
+//   kobuki_drive_cmd vel 0.05 0    steer by hand: forward 5 cm/s, no turn. One
+//                                  request is good for 0.3 s; the teleop server
+//                                  repeats it while a key is held
 //
 // Exit code: 0 the move was done (or the request was carried out), 1 it was
 // refused or stopped, 3 nobody answered (kobuki_drive is not running),
@@ -45,7 +48,8 @@ int main(int argc, char** argv) {
     }
     if (bad_option || request.empty() || port < 1024 || port > 65535 || request.size() > 100) {
         std::fprintf(stderr, "usage: %s [--port N] [--no-wait] [--timeout S] "
-                             "fwd METRES | turn DEGREES | stop | status | clear | quit\n", argv[0]);
+                             "fwd METRES | turn DEGREES | vel M_PER_S DEG_PER_S | stop | status | "
+                             "clear | quit\n", argv[0]);
         return 2;
     }
 

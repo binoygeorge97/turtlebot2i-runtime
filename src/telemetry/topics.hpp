@@ -40,8 +40,9 @@ struct BaseSample {
 
     double v_measured_m_s = 0.0;    // from the encoders
     double w_measured_rad_s = 0.0;
-    double v_target_m_s = 0.0;      // what the control tick wanted
-    double w_target_rad_s = 0.0;
+    double v_target_m_s = 0.0;      // what the control tick wanted. Steered by hand
+    double w_target_rad_s = 0.0;    // (move_kind 3): the person's command after limits
+                                    // and ramps, without the heading correction
     double distance_m = 0.0;        // mean wheel travel since start
     double gyro_bias_deg_s = 0.0;
 
@@ -64,7 +65,7 @@ struct BaseSample {
     // when has_drive is set; a program that just publishes BaseState leaves
     // all of this zero.
     std::uint8_t has_drive = 0;
-    std::uint8_t move_kind = 0;        // 0 none, 1 forward, 2 turn
+    std::uint8_t move_kind = 0;        // 0 none, 1 forward, 2 turn, 3 steered by hand
     std::uint8_t move_phase = 0;       // 0 idle, 1 running, 2 settling
     std::uint8_t heading_from_gyro = 0;
     std::uint8_t locked = 0;           // stop file present, or not released
