@@ -37,12 +37,25 @@ src/
 │   ├── safety_supervisor.*  latches bumper/cliff/wheel-drop/over-current faults
 │   └── base_controller.*    one control tick: safety, limits, ramps, output
 │
+├── telemetry/             Letting other processes watch the robot
+│   ├── shm_topic.hpp        newest value in shared memory: one writer, many readers
+│   ├── base_publisher.hpp   drive program -> /tb_base   (pose, speeds, faults)
+│   ├── camera_publisher.hpp Astra watcher -> /tb_depth, /tb_colour
+│   └── jpeg_encoder.*, web_server.*   what the viewer bridge needs
+│
+├── mapping/               Building the global map
+│   ├── depth_scan.*         depth image -> nearest obstacle per direction
+│   └── occupancy_grid.*     scans + pose -> free / occupied / unknown cells
+│
 └── app/                   Wiring it together into a program
     ├── shared_state.hpp     the ONLY data threads share
     ├── control_loop.*       the real-time thread: packet in -> command out
     ├── keyboard_teleop.*    drive from the terminal
     └── main.cpp             start-up order, shutdown, latency report
 
+tools/viewer_bridge.cpp    serves the live viewer (docs/viewer.md)
+tools/telemetry_sim.cpp    a pretend robot and camera for trying the viewer
+viewer/                    the viewer's web page (runs in a browser on the laptop)
 tools/fake_kobuki.cpp      a simulated Kobuki on a pseudo terminal
 tests/                     unit tests (no external test library needed)
 docs/architecture.md       threads, buffers, safety rules, roadmap
@@ -93,6 +106,19 @@ Drive with `w`/`s` (speed), `a`/`d` (turn) and `space` (stop). Five seconds
 in, the fake bumper fires, and the status line shows `faults: BUMPER` with
 output velocity 0. Press `c` to clear, and `q` to quit and print the latency
 report.
+
+## See what the robot sees: the live viewer
+
+```bash
+./build/telemetry_sim &                  # or the real drive program and watcher
+./build/viewer_bridge --www viewer
+```
+
+Then open `http://<robot>:8080` in a browser on the laptop (or
+`http://localhost:8080` on the same machine). It shows the camera picture,
+the map built so far, the driven path, the depth points in 3D and a model of
+the robot. The page only receives data; it cannot drive the robot. See
+[docs/viewer.md](docs/viewer.md).
 
 ## Listen to the robot without driving it
 
