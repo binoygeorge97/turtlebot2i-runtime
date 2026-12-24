@@ -56,6 +56,7 @@ add_library(tb_control
   src/control/odometry.cpp
   src/control/speed_corrector.cpp
   src/control/drive_corrector.cpp
+  src/control/motion_executor.cpp
   src/control/base_controller.cpp)
 target_link_libraries(tb_control PUBLIC tb_kobuki)
 
@@ -95,6 +96,15 @@ target_link_libraries(kobuki_monitor PRIVATE tb_kobuki)
 add_executable(kobuki_wheel_test tools/kobuki_wheel_test.cpp)
 target_link_libraries(kobuki_wheel_test PRIVATE tb_control)
 
+# The long-running drive program: keeps the base's connection open and
+# carries out short moves on request, with heading hold and accurate turns
+add_executable(kobuki_drive tools/kobuki_drive.cpp)
+target_link_libraries(kobuki_drive PRIVATE tb_control rt)   # rt: shared memory for telemetry
+
+# Sends one request to kobuki_drive and prints the answer. Links nothing
+# that can talk to the robot.
+add_executable(kobuki_drive_cmd tools/kobuki_drive_cmd.cpp)
+
 # The robot's side of the live viewer: reads the shared-memory topics, builds
 # the map and serves viewer/ to a browser. See docs/viewer.md
 add_executable(viewer_bridge tools/viewer_bridge.cpp)
@@ -114,6 +124,8 @@ add_executable(unit_tests
   tests/test_kobuki.cpp
   tests/test_control.cpp
   tests/test_drive.cpp
+  tests/test_motion.cpp
+  tests/test_clearance.cpp
   tests/test_telemetry.cpp
   tests/test_mapping.cpp)
 target_link_libraries(unit_tests PRIVATE tb_control tb_telemetry tb_mapping)

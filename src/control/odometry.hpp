@@ -103,7 +103,8 @@ public:
     // mean. Sensor noise at rest is about +-0.3 deg/s; someone turning the
     // robot by hand is several deg/s, and must not be learned as offset.
     static constexpr double kMaxSpreadDegS = 1.0;
-    // After the first window, later ones are blended in with this weight.
+    // The first 1 / kBlend windows are averaged equally; after that each
+    // new one is blended in with this weight.
     static constexpr double kBlend = 0.2;
 
 private:
@@ -115,6 +116,7 @@ private:
 
     std::array<double, kWindow> window_{};
     std::size_t window_count_ = 0;
+    int windows_used_ = 0;
 };
 
 }  // namespace tb::control

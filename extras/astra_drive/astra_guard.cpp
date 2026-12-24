@@ -9,7 +9,11 @@
 //      and from it the camera's height and tilt. Refuses to run if it cannot.
 //   2. Every depth frame (30 Hz): looks at the strip of space the robot would
 //      drive through (its width, from the floor up to its height) and sends
-//      one message to 127.0.0.1:PORT saying whether that strip is clear.
+//      one message to 127.0.0.1:PORT saying whether that strip is clear, and
+//      how much room there is on each side of it (the sideways distance from
+//      the robot's centreline to the nearest thing left and right of the
+//      strip, up to --side-range ahead). What to do about a tight side is the
+//      drive program's decision (kobuki_drive --side-min), not ours.
 //   3. On SIGUSR1: saves the latest colour and depth frames to the output
 //      directory, for a person (or Claude) to look at.
 //
@@ -30,6 +34,11 @@
 //
 //   astra_guard [--port 47800] [--out DIR] [--half-width 0.25]
 //               [--stop-distance 0.80] [--max-height 0.60]
+//               [--side-width 0.75] [--side-range 1.20]
+//
+// The arithmetic on the depth image (floor fit, strip and side readings) is
+// in the runtime, src/perception/depth_clearance.hpp, where it is tested on
+// drawn scenes. This file is the part that needs the camera.
 
 #include <OpenNI.h>
 
@@ -49,28 +58,21 @@
 #include <string>
 #include <vector>
 
+#include "control/clearance_message.hpp"
+#include "perception/depth_clearance.hpp"
+
 using namespace openni;
+using tb::control::ClearanceMessage;
+using tb::perception::Plane;
+using tb::perception::fit_floor;
 
 namespace {
 
-// Must match ClearanceMessage in turtlebot2i-runtime/tools/kobuki_wheel_test.cpp.
-struct ClearanceMessage {
-    std::uint32_t magic;
-    std::uint32_t sequence;
-    std::uint8_t clear;
-    std::uint8_t reason;
-    std::uint16_t nearest_mm;
-};
-constexpr std::uint32_t kClearanceMagic = 0x47444254;  // "TBDG"
-
-constexpr int kW = 640;
-constexpr int kH = 480;
-constexpr int kStep = 2;                 // look at every 2nd pixel each way
-constexpr double kFocalPx = 570.3;       // Astra depth, 640x480
-constexpr double kFloorBandM = 0.05;     // within this of the floor counts as floor
-constexpr double kBinM = 0.05;           // obstacle distances are binned this finely
-constexpr int kBins = 80;                // out to 4 m
-constexpr int kMinCluster = 12;          // pixels in one bin before it counts
+constexpr int kW = tb::perception::kDepthWidth;
+constexpr int kH = tb::perception::kDepthHeight;
+constexpr int kStep = tb::perception::kDepthStep;
+constexpr double kFocalPx = tb::perception::kDepthFocalPx;
+constexpr double kFloorBandM = tb::perception::kFloorBandM;
 constexpr int kWarmupFrames = 20;
 constexpr int kCalibrationFrames = 20;
 
@@ -78,64 +80,6 @@ volatile std::sig_atomic_t g_stop = 0;
 volatile std::sig_atomic_t g_snapshot = 0;
 void on_stop(int) { g_stop = 1; }
 void on_snapshot(int) { g_snapshot = 1; }
-
-struct Plane {  // floor: y = a z + b x + c in camera coordinates (x right, y up, z forward), metres
-    double a = 0, b = 0, c = 0;
-    double norm() const { return std::sqrt(1.0 + a * a + b * b); }
-    double height_of(double x, double y, double z) const { return (y - (a * z + b * x + c)) / norm(); }
-};
-
-// Least-squares floor fit on the lower part of one depth frame.
-bool fit_floor(const std::uint16_t* depth, Plane& out, int& points_used, double& residual_m) {
-    struct P { double x, y, z; };
-    std::vector<P> pts;
-    for (int v = kH - 110; v < kH; v += kStep) {
-        for (int u = 0; u < kW; u += kStep) {
-            const std::uint16_t mm = depth[v * kW + u];
-            if (mm == 0 || mm > 2500) continue;
-            const double z = mm / 1000.0;
-            pts.push_back({(u - (kW / 2 - 0.5)) * z / kFocalPx, ((kH / 2 - 0.5) - v) * z / kFocalPx, z});
-        }
-    }
-    Plane p;
-    for (int pass = 0; pass < 4; ++pass) {
-        if (pts.size() < 600) return false;
-        double s[3][4] = {};
-        for (const P& q : pts) {
-            const double r[3] = {q.z, q.x, 1.0};
-            for (int i = 0; i < 3; ++i) {
-                for (int j = 0; j < 3; ++j) s[i][j] += r[i] * r[j];
-                s[i][3] += r[i] * q.y;
-            }
-        }
-        for (int i = 0; i < 3; ++i) {
-            int best = i;
-            for (int k = i + 1; k < 3; ++k) if (std::abs(s[k][i]) > std::abs(s[best][i])) best = k;
-            for (int j = 0; j < 4; ++j) std::swap(s[i][j], s[best][j]);
-            if (std::abs(s[i][i]) < 1e-9) return false;
-            for (int k = 0; k < 3; ++k) {
-                if (k == i) continue;
-                const double f = s[k][i] / s[i][i];
-                for (int j = 0; j < 4; ++j) s[k][j] -= f * s[i][j];
-            }
-        }
-        p.a = s[0][3] / s[0][0];
-        p.b = s[1][3] / s[1][1];
-        p.c = s[2][3] / s[2][2];
-        if (pass < 3) {  // drop what is not floor and fit again
-            std::vector<P> keep;
-            for (const P& q : pts) if (std::abs(p.height_of(q.x, q.y, q.z)) < 0.03) keep.push_back(q);
-            pts.swap(keep);
-        }
-    }
-    std::vector<double> res;
-    for (const P& q : pts) res.push_back(std::abs(p.height_of(q.x, q.y, q.z)));
-    std::sort(res.begin(), res.end());
-    out = p;
-    points_used = static_cast<int>(pts.size());
-    residual_m = res[res.size() / 2];
-    return true;
-}
 
 void write_file_atomically(const std::string& path, const char* header, const std::uint8_t* data,
                            std::size_t size) {
@@ -156,6 +100,8 @@ int main(int argc, char** argv) {
     double half_width = 0.25;
     double stop_distance = 0.80;
     double max_height = 0.60;
+    double side_width = 0.75;
+    double side_range = 1.20;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
@@ -163,12 +109,20 @@ int main(int argc, char** argv) {
         else if (arg == "--half-width" && i + 1 < argc) half_width = std::atof(argv[++i]);
         else if (arg == "--stop-distance" && i + 1 < argc) stop_distance = std::atof(argv[++i]);
         else if (arg == "--max-height" && i + 1 < argc) max_height = std::atof(argv[++i]);
+        else if (arg == "--side-width" && i + 1 < argc) side_width = std::atof(argv[++i]);
+        else if (arg == "--side-range" && i + 1 < argc) side_range = std::atof(argv[++i]);
         else {
             std::fprintf(stderr, "usage: %s [--port N] [--out DIR] [--half-width M] "
-                                 "[--stop-distance M] [--max-height M]\n", argv[0]);
+                                 "[--stop-distance M] [--max-height M] [--side-width M] "
+                                 "[--side-range M]\n", argv[0]);
             return 2;
         }
     }
+    tb::perception::ClearanceZones zones;
+    zones.half_width_m = half_width;
+    zones.max_height_m = max_height;
+    zones.side_width_m = side_width;
+    zones.side_range_m = side_range;
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::signal(SIGINT, on_stop);
     std::signal(SIGTERM, on_stop);
@@ -180,10 +134,15 @@ int main(int argc, char** argv) {
     dest.sin_port = htons(static_cast<std::uint16_t>(port));
     dest.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     std::uint32_t sequence = 0;
-    auto send_status = [&](bool clear, int reason, int nearest_mm) {
-        ClearanceMessage m{kClearanceMagic, sequence++, static_cast<std::uint8_t>(clear ? 1 : 0),
-                           static_cast<std::uint8_t>(reason),
-                           static_cast<std::uint16_t>(std::clamp(nearest_mm, 0, 65535))};
+    auto send_status = [&](bool clear, int reason, int nearest_mm, int left_mm = 0,
+                           int right_mm = 0) {
+        ClearanceMessage m;
+        m.sequence = sequence++;
+        m.clear = static_cast<std::uint8_t>(clear ? 1 : 0);
+        m.reason = static_cast<std::uint8_t>(reason);
+        m.nearest_mm = static_cast<std::uint16_t>(std::clamp(nearest_mm, 0, 65535));
+        m.left_mm = static_cast<std::uint16_t>(std::clamp(left_mm, 0, 65535));
+        m.right_mm = static_cast<std::uint16_t>(std::clamp(right_mm, 0, 65535));
         (void)::sendto(sock, &m, sizeof(m), 0, reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
     };
 
@@ -242,6 +201,7 @@ int main(int argc, char** argv) {
     using clock = std::chrono::steady_clock;
     auto last_report = clock::now();
     int clear_frames = 0, total_frames = 0, last_nearest = 0, last_reason = 0;
+    int last_left = 0, last_right = 0;
     int moved_checks = 0;       // floor checks in a row that disagreed with start-up
     bool camera_moved = false;  // latched
     double height_now = 0.0, tilt_now = 0.0, floor_shift = 0.0;
@@ -266,6 +226,7 @@ int main(int argc, char** argv) {
             if (colour_stream.readFrame(&frame) == STATUS_OK) {
                 const auto* d = static_cast<const std::uint8_t*>(frame.getData());
                 colour.assign(d, d + frame.getDataSize());
+                // TELEMETRY HOOK (colour): `colour` holds the new 640x480 RGB frame.
             }
             continue;
         }
@@ -276,6 +237,7 @@ int main(int argc, char** argv) {
             break;
         }
         std::memcpy(depth.data(), frame.getData(), depth.size() * 2);
+        // TELEMETRY HOOK (depth): `depth` holds the new 640x480 frame, in mm.
         depth_seen = true;
         last_depth_time = now;
         ++frames;
@@ -293,9 +255,12 @@ int main(int argc, char** argv) {
                 write_file_atomically(out_dir + "/guard_colour.ppm", "P6\n640 480\n255\n",
                                       colour.data(), colour.size());
             }
-            char text[200];
-            std::snprintf(text, sizeof(text), "clear=%d reason=%d nearest_mm=%d floor_blank_pct=%.0f\n",
-                          last_reason == 0 ? 1 : 0, last_reason, last_nearest, 100.0 * last_blank);
+            char text[240];
+            std::snprintf(text, sizeof(text),
+                          "clear=%d reason=%d nearest_mm=%d left_mm=%d right_mm=%d "
+                          "floor_blank_pct=%.0f\n",
+                          last_reason == 0 ? 1 : 0, last_reason, last_nearest, last_left, last_right,
+                          100.0 * last_blank);
             write_file_atomically(out_dir + "/guard_status.txt", text, nullptr, 0);
             std::printf("snapshot written\n");
         }
@@ -363,39 +328,21 @@ int main(int argc, char** argv) {
                 exit_code = 3;
                 break;
             }
-            std::printf("watching a strip %.2f m wide, floor+%.2f to %.2f m, stop distance %.2f m\n",
-                        2 * half_width, kFloorBandM, max_height, stop_distance);
+            std::printf("watching a strip %.2f m wide, floor+%.2f to %.2f m, stop distance %.2f m; "
+                        "sides out to %.2f m from the centreline, up to %.2f m ahead\n",
+                        2 * half_width, kFloorBandM, max_height, stop_distance, side_width,
+                        side_range);
+            // TELEMETRY HOOK (floor): `floor` (a, b, c) is final from here on.
             calibrated = true;
             continue;
         }
 
         // ---- Every frame: is the strip ahead clear? ----
-        int bins[kBins] = {};
-        int valid = 0, total = 0;
-        for (int v = 0; v < kH; v += kStep) {
-            for (int u = 0; u < kW; u += kStep) {
-                ++total;
-                const std::uint16_t mm = depth[v * kW + u];
-                if (mm == 0) continue;
-                ++valid;
-                const double z = mm / 1000.0;
-                const double x = (u - (kW / 2 - 0.5)) * z / kFocalPx;
-                if (std::abs(x) > half_width) continue;
-                const double y = ((kH / 2 - 0.5) - v) * z / kFocalPx;
-                const double h = floor.height_of(x, y, z);
-                if (h > kFloorBandM && h < max_height) {
-                    const int bin = static_cast<int>(z / kBinM);
-                    if (bin < kBins) ++bins[bin];
-                }
-            }
-        }
-        int nearest_mm = 0;
-        for (int k = 0; k < kBins; ++k) {
-            if (bins[k] >= kMinCluster) {
-                nearest_mm = static_cast<int>(k * kBinM * 1000.0);
-                break;
-            }
-        }
+        const tb::perception::FrameClearance seen =
+            tb::perception::analyse_frame(depth.data(), floor, zones);
+        const int valid = seen.valid;
+        const int total = seen.total;
+        const int nearest_mm = seen.nearest_mm;
         int blank = 0;
         for (int index : patch) if (depth[index] == 0) ++blank;
         const double blank_share = static_cast<double>(blank) / static_cast<double>(patch.size());
@@ -429,18 +376,23 @@ int main(int argc, char** argv) {
         else if (nearest_mm != 0 && nearest_mm < stop_distance * 1000.0) reason = 1;
         else if (blank_share > 0.5) reason = 2;
         else if (camera_moved) reason = 7;
-        send_status(reason == 0, reason, nearest_mm);
+        send_status(reason == 0, reason, nearest_mm, seen.left_mm, seen.right_mm);
 
         ++total_frames;
         if (reason == 0) ++clear_frames;
         last_nearest = nearest_mm;
+        last_left = seen.left_mm;
+        last_right = seen.right_mm;
         last_reason = reason;
         last_blank = blank_share;
         if (std::chrono::duration<double>(now - last_report).count() >= 1.0) {
-            std::printf("%s  nearest in strip %s%d mm  watched floor blank %2.0f%%  depth valid %2.0f%%  "
+            std::printf("%s  nearest in strip %s%d mm  room left %s%d mm, right %s%d mm  "
+                        "watched floor blank %2.0f%%  depth valid %2.0f%%  "
                         "(%d of %d frames clear)  floor shift %+.0f%%\n",
                         reason == 0 ? "CLEAR  " : reason == 1 ? "BLOCKED" : reason == 2 ? "BLIND  " : reason == 7 ? "MOVED  " : "EMPTY  ",
-                        nearest_mm == 0 ? "none " : "", nearest_mm, 100.0 * blank_share,
+                        nearest_mm == 0 ? "none " : "", nearest_mm,
+                        seen.left_mm == 0 ? "open " : "", seen.left_mm,
+                        seen.right_mm == 0 ? "open " : "", seen.right_mm, 100.0 * blank_share,
                         100.0 * valid / total, clear_frames, total_frames, 100.0 * floor_shift);
             last_report = now;
             clear_frames = total_frames = 0;

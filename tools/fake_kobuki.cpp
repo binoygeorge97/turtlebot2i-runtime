@@ -18,12 +18,19 @@
 //                           the real robot on the floor is nearer 0.046)
 //   --gyro-bias DEG_PER_S   raw gyro offset (default -0.27)
 //   --no-gyro               leave the raw gyro block out of the stream
+//   --left-lag M_PER_S      left wheel's shortfall is this much larger
+//   --right-scale X         right wheel covers X times the ground its encoder
+//                           counts (1.02 creeps left about 1 degree per 20 cm)
+//   --turn-scrub X          a turn loses this share of its rotation (0.1 = a
+//                           10 degree turn by the encoders is really 9)
 //   --bump-at SEC           press the centre bumper for one second at SEC
 //   --cliff-at SEC          report a cliff for one second at SEC
 //   --jam-at SEC            left wheel stops turning from SEC onwards
 //   --freeze-encoders-at SEC  both encoders stop counting from SEC onwards
 //   --wheels-up             report both wheel-drop sensors triggered
 //   --quiet                 do not print received commands
+//
+// kill -USR1 makes it print where the simulated robot really is right now.
 //
 // When it exits it prints how far each simulated wheel really went.
 
@@ -51,7 +58,9 @@ namespace {
 using namespace tb;
 
 volatile std::sig_atomic_t g_stop = 0;
+volatile std::sig_atomic_t g_report = 0;
 void on_signal(int) { g_stop = 1; }
+void on_report(int) { g_report = 1; }
 
 bool in_window(double t, double start) { return start >= 0 && t >= start && t < start + 1.0; }
 
@@ -74,13 +83,16 @@ int main(int argc, char** argv) {
         else if (arg == "--shortfall" && i + 1 < argc) config.shortfall_m_s = std::atof(argv[++i]);
         else if (arg == "--gyro-bias" && i + 1 < argc) config.gyro_bias_deg_s = std::atof(argv[++i]);
         else if (arg == "--no-gyro") config.has_gyro = false;
+        else if (arg == "--left-lag" && i + 1 < argc) config.left_shortfall_extra_m_s = std::atof(argv[++i]);
+        else if (arg == "--right-scale" && i + 1 < argc) config.right_ground_scale = std::atof(argv[++i]);
+        else if (arg == "--turn-scrub" && i + 1 < argc) config.turn_scrub = std::atof(argv[++i]);
         else if (arg == "--ideal") config.ideal = true;
         else if (arg == "--wheels-up") wheels_up = true;
         else if (arg == "--quiet") quiet = true;
         else {
             std::fprintf(stderr,
                          "usage: %s [--ideal] [--shortfall M_PER_S] [--gyro-bias DEG_PER_S] "
-                         "[--no-gyro] [--bump-at SEC] [--cliff-at SEC] [--jam-at SEC] "
+                         "[--no-gyro] [--left-lag M_PER_S] [--right-scale X] [--turn-scrub X] [--bump-at SEC] [--cliff-at SEC] [--jam-at SEC] "
                          "[--freeze-encoders-at SEC] [--wheels-up] [--quiet]\n",
                          argv[0]);
             return 2;
@@ -103,6 +115,7 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
+    std::signal(SIGUSR1, on_report);
 
     sim::BaseModel robot(config);
     kobuki::FrameParser parser;
@@ -137,6 +150,12 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        if (g_report) {
+            g_report = 0;
+            std::printf("truth: %.3f m ahead, %+.3f m to the left, heading %+.2f deg\n",
+                        robot.x_m(), robot.y_m(), robot.heading_deg());
+            std::fflush(stdout);
+        }
         if (core::now_ns() < next_send) {
             continue;
         }
@@ -165,9 +184,9 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("\nsimulated robot really went: left %.3f m, right %.3f m, turned %+.2f deg; "
-                "peak command %d mm/s\n",
+                "peak command %d mm/s; ended %.3f m ahead, %+.3f m to the left\n",
                 robot.left_travel_m(), robot.right_travel_m(), robot.heading_deg(),
-                peak_command_mm_s);
+                peak_command_mm_s, robot.x_m(), robot.y_m());
     ::close(master);
     return 0;
 }

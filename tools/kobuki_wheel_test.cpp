@@ -1,7 +1,9 @@
 // kobuki_wheel_test.cpp
 //
 // The first program allowed to move the base: one short, slow wheel run with
-// the robot propped up so the wheels spin in the air.
+// the robot propped up so the wheels spin in the air. Still the tool for a
+// single timed run and for measuring the wheels; for driving, use
+// kobuki_drive, which stays connected and holds its heading.
 //
 //   kobuki_wheel_test --port /dev/ttyUSB0 --wheels-off-floor | --on-floor
 //                     [--speed 0.05] [--seconds 2] [--spin] [--reverse]
@@ -80,6 +82,7 @@
 #include <cstring>
 #include <string>
 
+#include "control/clearance_message.hpp"
 #include "control/drive_corrector.hpp"
 #include "core/clock.hpp"
 #include "drivers/kobuki/frame_parser.hpp"
@@ -100,16 +103,10 @@ constexpr core::TimeNs kLinkTimeoutNs = 100 * core::kNsPerMs;
 constexpr core::TimeNs kSettleNs = 500 * core::kNsPerMs;
 constexpr core::TimeNs kClearanceTimeoutNs = 300 * core::kNsPerMs;
 
-// What the obstacle watcher sends, once per depth frame. 12 bytes, host byte
-// order (it only ever travels over the loopback interface).
-struct ClearanceMessage {
-    std::uint32_t magic;        // kClearanceMagic
-    std::uint32_t sequence;
-    std::uint8_t clear;         // 1 = the way ahead is clear
-    std::uint8_t reason;        // why not: watcher's own code, printed as is
-    std::uint16_t nearest_mm;   // nearest obstacle ahead, 0 = none seen
-};
-constexpr std::uint32_t kClearanceMagic = 0x47444254;  // "TBDG"
+// What the obstacle watcher sends is in control/clearance_message.hpp. Only
+// the part about the strip ahead is used here.
+using control::ClearanceMessage;
+using control::kClearanceMagic;
 
 // Listens for ClearanceMessages. Knows only what the latest one said and
 // when it arrived.
@@ -125,8 +122,15 @@ public:
         return ::bind(fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0;
     }
     void poll(core::TimeNs now) {
-        ClearanceMessage m{};
-        while (::recv(fd_, &m, sizeof(m), 0) == static_cast<ssize_t>(sizeof(m))) {
+        for (;;) {
+            ClearanceMessage m{};
+            const ssize_t n = ::recv(fd_, &m, sizeof(m), 0);
+            if (n < 0) break;
+            // With or without the side readings.
+            if (n != static_cast<ssize_t>(control::kClearanceSize) &&
+                n != static_cast<ssize_t>(control::kClearanceSizeWithoutSides)) {
+                continue;
+            }
             if (m.magic != kClearanceMagic) continue;
             last_ = m;
             last_ns_ = now;

@@ -12,6 +12,13 @@
 //   * Speed changes take roughly 0.1-0.2 s.
 //   * The raw gyro has a constant offset that the base does not remove, so
 //     the base's own heading drifts while standing still.
+//   * On the floor the two wheels are not twins. Driving "straight" by the
+//     encoders crept 0.4-1.2 degrees left per 20 cm, and a turn the encoders
+//     called 10 degrees was about 9 by the gyro. Three switches copy that:
+//     one wheel can be slower to get going (left_shortfall_extra_m_s), one
+//     can cover more ground per encoder tick (right_ground_scale), and a
+//     turn can lose part of its rotation to tyre scrub (turn_scrub). All
+//     three are off by default.
 //
 // It is a stand-in, not a fitted model. It is good for checking that the
 // control code does the right thing; the real robot has the last word.
@@ -34,21 +41,27 @@ struct BaseModelConfig {
     bool has_gyro = true;              // send the raw gyro block
     double gyro_bias_deg_s = -0.27;
     double gyro_noise_deg_s = 0.15;    // peak, uniform
+
+    // Differences between the wheels and between encoders and the floor.
+    double left_shortfall_extra_m_s = 0.0;  // left wheel's shortfall is this much larger
+    double right_ground_scale = 1.0;        // ground covered per encoder tick, right wheel
+    double turn_scrub = 0.0;                // share of a turn the tyres lose (0.1 = 10%)
 };
 
 class WheelModel {
 public:
     // Advance by dt with the given commanded speed. Returns the new speed.
-    double step(double command, double dt, const BaseModelConfig& c, bool jammed) noexcept {
+    double step(double command, double dt, const BaseModelConfig& c, bool jammed,
+                double extra_shortfall = 0.0) noexcept {
+        const double shortfall = c.shortfall_m_s + extra_shortfall;
         double target = 0.0;
         if (std::abs(command) < 1e-6) {
             made_up_ = 0.0;
         } else {
             const double direction = command > 0.0 ? 1.0 : -1.0;
             const double error = std::abs(command) - speed_ * direction;
-            made_up_ = std::clamp(made_up_ + c.shortfall_decay_per_s * error * dt, 0.0,
-                                  c.shortfall_m_s);
-            target = direction * std::max(0.0, std::abs(command) - c.shortfall_m_s + made_up_);
+            made_up_ = std::clamp(made_up_ + c.shortfall_decay_per_s * error * dt, 0.0, shortfall);
+            target = direction * std::max(0.0, std::abs(command) - shortfall + made_up_);
         }
         if (c.ideal) {
             speed_ = command;
@@ -102,16 +115,24 @@ public:
         double left_cmd = 0.0;
         double right_cmd = 0.0;
         wheel_commands(command_, left_cmd, right_cmd);
-        const double left = left_.step(left_cmd, dt, config_, jam_left_);
+        const double left =
+            left_.step(left_cmd, dt, config_, jam_left_, config_.left_shortfall_extra_m_s);
         const double right = right_.step(right_cmd, dt, config_, false);
 
+        // What the encoders count is wheel rotation ...
         left_m_ += left * dt;
         right_m_ += right * dt;
         if (!freeze_encoders_) {
             left_ticks_ += left * dt / kobuki::kMetersPerTick;
             right_ticks_ += right * dt / kobuki::kMetersPerTick;
         }
-        w_rad_s_ = (right - left) / kobuki::kWheelBaseM;
+        // ... what the robot does on the floor can differ a little.
+        const double left_ground = left;
+        const double right_ground = right * config_.right_ground_scale;
+        const double v = 0.5 * (left_ground + right_ground);
+        w_rad_s_ = (right_ground - left_ground) / kobuki::kWheelBaseM * (1.0 - config_.turn_scrub);
+        x_m_ += v * std::cos(heading_rad_) * dt;
+        y_m_ += v * std::sin(heading_rad_) * dt;
         heading_rad_ += w_rad_s_ * dt;
         // The base's own heading integrates the gyro, offset and all.
         constexpr double kRadPerDeg = 3.14159265358979323846 / 180.0;
@@ -162,6 +183,8 @@ public:
     double left_travel_m() const noexcept { return left_m_; }
     double right_travel_m() const noexcept { return right_m_; }
     double heading_deg() const noexcept { return heading_rad_ * 180.0 / 3.14159265358979323846; }
+    double x_m() const noexcept { return x_m_; }  // forward at start
+    double y_m() const noexcept { return y_m_; }  // left at start
 
 private:
     // Same numbers every run: a small linear congruential generator, -1..1.
@@ -185,6 +208,8 @@ private:
     double right_ticks_ = 0.0;
     double w_rad_s_ = 0.0;
     double heading_rad_ = 0.0;
+    double x_m_ = 0.0;
+    double y_m_ = 0.0;
     double base_heading_rad_ = 0.0;
     double time_s_ = 0.0;
     std::uint32_t frame_ = 0;

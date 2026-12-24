@@ -1,6 +1,6 @@
 #!/bin/bash
 # Simulated runs only: every run talks to fake_kobuki on a pseudo terminal.
-B=~/turtlebot2i-runtime-wip/build
+B=${B:-~/turtlebot2i-runtime-wip/build}
 run() {  # run "title" "fake options" "tool options"
   echo; echo "=== $1 ==="
   $B/fake_kobuki --quiet $2 > /tmp/fake.out 2>&1 &
