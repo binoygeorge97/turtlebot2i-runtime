@@ -5,7 +5,22 @@
 //
 //   kobuki_wheel_test --port /dev/ttyUSB0 --wheels-off-floor | --on-floor
 //                     [--speed 0.05] [--seconds 2] [--spin] [--reverse]
-//                     [--closed-loop] [--log FILE]
+//                     [--closed-loop] [--distance M | --angle DEG]
+//                     [--clear-port N] [--stop-file PATH] [--log FILE]
+//
+// --distance M and --angle DEG (with --spin) end the move once the encoders
+// say that far has been covered, if that comes before the time is up. They
+// can only shorten a run.
+//
+// --clear-port N makes a forward move depend on an obstacle watcher: another
+// program that looks at a depth camera and sends a small UDP message to
+// 127.0.0.1:N for every frame, saying whether the way ahead is clear. The
+// move does not start without a fresh "clear", and stops as soon as one says
+// "not clear" or none has arrived for 300 ms. Reverse is refused with this
+// option, because nothing looks backwards. Spins do not use it.
+//
+// --stop-file PATH is a brake for a person: if that file exists the tool
+// refuses to start, and it stops if the file appears during a move.
 //
 // --closed-loop uses the encoders to make the wheels really run at --speed
 // (control/drive_corrector.hpp, the same code the runtime uses). The command
@@ -35,6 +50,8 @@
 //   * motor over-current reported by the base
 //   * no packet from the base for 100 ms
 //   * with --closed-loop: a stalled wheel, a silent encoder, or a runaway wheel
+//   * with --clear-port: an obstacle ahead, or the watcher going quiet
+//   * with --stop-file: the file appearing
 //   * the time limit
 // A small guard process is started before the first motion command. If this
 // program dies for any reason, even kill -9 or a crash, the guard notices
@@ -48,6 +65,9 @@
 //   --on-floor          no wheel-drop, no cliff, charger unplugged; lifting
 //                       the robot or reaching an edge stops the run
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -57,6 +77,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include "control/drive_corrector.hpp"
@@ -77,6 +98,53 @@ constexpr core::TimeNs kListenNs = 500 * core::kNsPerMs;
 constexpr core::TimeNs kListenClosedLoopNs = 1500 * core::kNsPerMs;  // gyro offset
 constexpr core::TimeNs kLinkTimeoutNs = 100 * core::kNsPerMs;
 constexpr core::TimeNs kSettleNs = 500 * core::kNsPerMs;
+constexpr core::TimeNs kClearanceTimeoutNs = 300 * core::kNsPerMs;
+
+// What the obstacle watcher sends, once per depth frame. 12 bytes, host byte
+// order (it only ever travels over the loopback interface).
+struct ClearanceMessage {
+    std::uint32_t magic;        // kClearanceMagic
+    std::uint32_t sequence;
+    std::uint8_t clear;         // 1 = the way ahead is clear
+    std::uint8_t reason;        // why not: watcher's own code, printed as is
+    std::uint16_t nearest_mm;   // nearest obstacle ahead, 0 = none seen
+};
+constexpr std::uint32_t kClearanceMagic = 0x47444254;  // "TBDG"
+
+// Listens for ClearanceMessages. Knows only what the latest one said and
+// when it arrived.
+class ClearanceListener {
+public:
+    bool open(int port) {
+        fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+        if (fd_ < 0) return false;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<std::uint16_t>(port));
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        return ::bind(fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0;
+    }
+    void poll(core::TimeNs now) {
+        ClearanceMessage m{};
+        while (::recv(fd_, &m, sizeof(m), 0) == static_cast<ssize_t>(sizeof(m))) {
+            if (m.magic != kClearanceMagic) continue;
+            last_ = m;
+            last_ns_ = now;
+            have_ = true;
+        }
+    }
+    bool fresh(core::TimeNs now) const { return have_ && now - last_ns_ <= kClearanceTimeoutNs; }
+    bool clear(core::TimeNs now) const { return fresh(now) && last_.clear == 1; }
+    const ClearanceMessage& last() const { return last_; }
+
+private:
+    int fd_ = -1;
+    bool have_ = false;
+    core::TimeNs last_ns_ = 0;
+    ClearanceMessage last_{};
+};
+
+bool file_exists(const std::string& path) { return !path.empty() && ::access(path.c_str(), F_OK) == 0; }
 
 volatile std::sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
@@ -150,7 +218,8 @@ constexpr std::size_t kMaxLogRows = 512;
 [[noreturn]] void usage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s --port PATH (--wheels-off-floor | --on-floor) [--speed M_PER_S] "
-                 "[--seconds N] [--spin] [--reverse] [--closed-loop] [--log FILE]\n"
+                 "[--seconds N] [--spin] [--reverse] [--closed-loop] [--distance M | --angle DEG] "
+                 "[--clear-port N] [--stop-file PATH] [--log FILE]\n"
                  "  speed is capped at %.2f m/s, seconds at %.0f\n",
                  argv0, kMaxSpeed, kMaxSeconds);
     std::exit(2);
@@ -166,6 +235,10 @@ int main(int argc, char** argv) {
     bool spin = false;
     bool reverse = false;
     bool closed_loop = false;
+    double distance = 0.0;   // 0 = not given
+    double angle_deg = 0.0;  // 0 = not given
+    int clear_port = 0;      // 0 = not given
+    std::string stop_file;
     double speed = 0.05;
     double seconds = 2.0;
     for (int i = 1; i < argc; ++i) {
@@ -178,6 +251,10 @@ int main(int argc, char** argv) {
         else if (arg == "--spin") spin = true;
         else if (arg == "--reverse") reverse = true;
         else if (arg == "--closed-loop") closed_loop = true;
+        else if (arg == "--distance" && i + 1 < argc) distance = std::atof(argv[++i]);
+        else if (arg == "--angle" && i + 1 < argc) angle_deg = std::atof(argv[++i]);
+        else if (arg == "--clear-port" && i + 1 < argc) clear_port = std::atoi(argv[++i]);
+        else if (arg == "--stop-file" && i + 1 < argc) stop_file = argv[++i];
         else if (arg == "--log" && i + 1 < argc) log_path = argv[++i];
         else usage(argv[0]);
     }
@@ -196,6 +273,32 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "refusing: --seconds must be in [%.1f, %.0f]\n",
                      2.0 * kRampSeconds, kMaxSeconds);
         return 2;
+    }
+
+    if (distance < 0.0 || angle_deg < 0.0 || (distance > 0.0 && spin) ||
+        (angle_deg > 0.0 && !spin)) {
+        std::fprintf(stderr, "refusing: --distance is for straight moves and --angle for --spin; "
+                             "both must be positive (use --reverse for the other direction)\n");
+        return 2;
+    }
+    if (clear_port != 0 && (clear_port < 1024 || clear_port > 65535)) {
+        std::fprintf(stderr, "refusing: --clear-port must be in 1024..65535\n");
+        return 2;
+    }
+    if (clear_port != 0 && reverse && !spin) {
+        std::fprintf(stderr, "refusing: no reversing with --clear-port, nothing looks backwards\n");
+        return 2;
+    }
+    if (file_exists(stop_file)) {
+        std::fprintf(stderr, "refusing to move: the stop file %s exists\n", stop_file.c_str());
+        return 2;
+    }
+    // The obstacle watcher matters only when driving forwards.
+    const bool needs_clearance = clear_port != 0 && !spin;
+    ClearanceListener clearance;
+    if (needs_clearance && !clearance.open(clear_port)) {
+        std::perror("refusing to move: cannot listen for the obstacle watcher");
+        return 1;
     }
 
     // Any way the session can end sets g_stop; a failed write to a closed
@@ -240,7 +343,11 @@ int main(int argc, char** argv) {
     const core::TimeNs start = core::now_ns();
     core::TimeNs phase_start = start;
     core::TimeNs last_packet = start;
-    const auto total_ns = static_cast<core::TimeNs>(seconds * core::kNsPerSec);
+    // How long this move runs. Starts as --seconds; reaching --distance or
+    // --angle can shorten it, nothing can lengthen it.
+    double run_seconds = seconds;
+    bool target_reached = false;
+    const double half_base = kobuki::kWheelBaseM / 2.0;
 
     std::printf("listening for %.1f s before moving...\n",
                 static_cast<double>(listen_ns) / core::kNsPerSec);
@@ -249,6 +356,7 @@ int main(int argc, char** argv) {
     while (phase != Phase::Done) {
         const long n = port.read_some(rx, 20);
         const core::TimeNs now = core::now_ns();
+        if (needs_clearance) clearance.poll(now);
 
         bool packet = false;
         for (long i = 0; i < n; ++i) {
@@ -283,6 +391,11 @@ int main(int argc, char** argv) {
             abort_reason = "cliff sensor triggered";
         else if (have_first && on_floor && last.basic.charger != kobuki::charger::kDischarging)
             abort_reason = "charger is plugged in";
+        else if (file_exists(stop_file)) abort_reason = "stop file present (someone pressed stop)";
+        else if (needs_clearance && phase == Phase::Move && !clearance.fresh(now))
+            abort_reason = "obstacle watcher went quiet";
+        else if (needs_clearance && phase == Phase::Move && !clearance.clear(now))
+            abort_reason = "obstacle ahead";
         else if (drive.stalled())
             abort_reason = "a wheel is not turning (stalled, or its encoder stopped counting)";
         else if (drive.overspeed()) abort_reason = "a wheel is running faster than asked";
@@ -334,6 +447,18 @@ int main(int argc, char** argv) {
                                 spin ? "spin" : (reverse ? "reverse" : "forward"), speed, seconds,
                                 closed_loop ? ", speed corrected from the encoders" : "");
                     std::fflush(stdout);
+                    if (needs_clearance && !clearance.clear(now)) {
+                        if (clearance.fresh(now)) {
+                            std::printf("not moving: the obstacle watcher says not clear "
+                                        "(reason %d, nearest %d mm)\n",
+                                        clearance.last().reason, clearance.last().nearest_mm);
+                        } else {
+                            std::printf("not moving: nothing heard from the obstacle watcher\n");
+                        }
+                        stop_reason = "way ahead not confirmed clear";
+                        phase = Phase::Done;
+                        break;
+                    }
                     if (!start_stop_guard(port)) {
                         stop_reason = "could not start the stop guard";
                         phase = Phase::Done;
@@ -348,7 +473,28 @@ int main(int argc, char** argv) {
                 break;
 
             case Phase::Move:
-                if (now - phase_start >= total_ns) {
+                // Far enough? Then start the ramp down now. The ramp itself
+                // covers speed * ramp / 2, so begin that much early.
+                if (!target_reached && (distance > 0.0 || angle_deg > 0.0)) {
+                    const double left_m =
+                        tick_delta(last.basic.left_encoder, first.basic.left_encoder) *
+                        kobuki::kMetersPerTick;
+                    const double right_m =
+                        tick_delta(last.basic.right_encoder, first.basic.right_encoder) *
+                        kobuki::kMetersPerTick;
+                    const double coast_m = speed * kRampSeconds / 2.0;
+                    const double done_m = spin ? std::abs(right_m - left_m) / 2.0
+                                               : std::abs(left_m + right_m) / 2.0;
+                    const double want_m =
+                        spin ? angle_deg * 3.14159265358979323846 / 180.0 * half_base : distance;
+                    if (done_m >= want_m - coast_m) {
+                        target_reached = true;
+                        run_seconds = std::min(
+                            run_seconds,
+                            static_cast<double>(now - phase_start) / core::kNsPerSec + kRampSeconds);
+                    }
+                }
+                if (now - phase_start >= static_cast<core::TimeNs>(run_seconds * core::kNsPerSec)) {
                     send(port, {});
                     last_cmd = {};
                     target_now = 0.0;
@@ -356,7 +502,7 @@ int main(int argc, char** argv) {
                     phase_start = now;
                 } else if (packet) {
                     const double k = profile(
-                        static_cast<double>(now - phase_start) / core::kNsPerSec, seconds);
+                        static_cast<double>(now - phase_start) / core::kNsPerSec, run_seconds);
                     double v_send = v_peak * k;
                     double w_send = w_peak * k;
                     target_now = speed * k;
@@ -413,9 +559,20 @@ int main(int argc, char** argv) {
         std::printf("own heading change:  %+.2f deg (gyro offset %+.3f deg/s removed)\n",
                     drive.gyro().heading_deg(), drive.gyro().bias_deg_s());
     }
-    std::printf("%s %.3f m per wheel for a full run%s\n",
-                closed_loop ? "target" : "expected about", expected_m,
-                spin ? " (opposite signs for a spin)" : "");
+    std::printf("encoder heading change: %+.2f deg\n",
+                (right - left) * kobuki::kMetersPerTick / kobuki::kWheelBaseM * 180.0 /
+                    3.14159265358979323846);
+    if (distance > 0.0) {
+        std::printf("asked for %.3f m%s\n", distance,
+                    target_reached ? "" : " (time ran out first)");
+    } else if (angle_deg > 0.0) {
+        std::printf("asked for %.1f deg%s\n", angle_deg,
+                    target_reached ? "" : " (time ran out first)");
+    } else {
+        std::printf("%s %.3f m per wheel for a full run%s\n",
+                    closed_loop ? "target" : "expected about", expected_m,
+                    spin ? " (opposite signs for a spin)" : "");
+    }
     std::printf("highest speed sent on the wire: %d mm/s (cap %.0f)\n", max_wire_mm_s,
                 kMaxSpeed * 1000.0);
     std::printf("peak PWM %d, peak motor current %d mA, packets ok %llu, checksum errors %llu\n",
