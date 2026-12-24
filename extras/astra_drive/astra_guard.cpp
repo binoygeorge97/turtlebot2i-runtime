@@ -6,7 +6,9 @@
 //
 // What it does:
 //   1. Start-up (robot standing still): finds the floor in the depth image
-//      and from it the camera's height and tilt. Refuses to run if it cannot.
+//      and from it the camera's height and tilt. Refuses to run if what it
+//      finds is not where the floor has to be for this camera's mounting
+//      (--camera-height, --camera-tilt-down), or if something fills the view.
 //   2. Every depth frame (30 Hz): looks at the strip of space the robot would
 //      drive through (its width, from the floor up to its height) and sends
 //      one message to 127.0.0.1:PORT saying whether that strip is clear, and
@@ -27,21 +29,49 @@
 //             measure anything nearer than about 0.6 m)
 //   reason 3  almost the whole depth image is empty
 //   reason 4  no depth frame arrived for 200 ms
-//   reason 7  the camera is no longer where it was at start-up. Twice a
-//             second the distance to each watched floor pixel is compared
-//             with what it was at start-up; if they have shifted together by
-//             more than 12% (about 1 degree of tilt, or 2 cm of height) the
-//             camera has moved. Restart the watcher with the robot still.
+//   reason 5  still finding the floor at start-up
+//   reason 7  the watched floor no longer reads as it did when the floor was
+//             found. Twice a second the distance to each watched floor pixel
+//             is compared with what it was then; if they have shifted
+//             together by more than 12% (about 3 degrees of tilt, or 4 cm of
+//             height), with hardly any still reading as before, the camera
+//             has moved, or the floor was never the floor. (A box or a wall
+//             shifts only the pixels it covers; that is reason 1 or 2.)
+//             From then on it looks for the floor again on every frame, and
+//             carries on by itself once it finds a surface where the floor
+//             has to be, or once the old floor reads as before. Until then it
+//             stays not clear. It never takes a platform or a drop of more
+//             than 5 cm for the floor.
 // If this program dies, the messages stop, and the receiver treats silence
 // as "not clear".
 //
 //   astra_guard [--port 47800] [--out DIR] [--half-width 0.25]
 //               [--stop-distance 0.80] [--max-height 0.60]
 //               [--side-width 0.75] [--side-range 1.20]
+//               [--camera-height 0.34] [--camera-tilt-down 6.5] [--propped]
+//               [--no-colour] [--blind-rule floor-share|dark-stretch]
 //
-// The arithmetic on the depth image (floor fit, strip and side readings) is
-// in the runtime, src/perception/depth_clearance.hpp, where it is tested on
-// drawn scenes. This file is the part that needs the camera.
+// --camera-height and --camera-tilt-down say where the floor has to be, as
+// measured with the robot on the floor; a fit within 5 cm and 4 degrees of
+// them is accepted. --propped is for the robot standing on a prop with its
+// wheels in the air: the floor may then be 0.25 to 0.60 m below the camera.
+// --no-colour leaves the colour stream off (snapshots are then depth only).
+//
+// --blind-rule chooses how reason 2 is decided. floor-share (the default, and
+// the rule the robot has run so far): more than half of the watched floor
+// without a reading. dark-stretch: a stretch along the image's lower edge
+// that has had no reading at all for a second, which is what a thing too
+// close to measure does and the lab's dark carpet does not; with it the
+// image also counts as empty below 40% with a reading instead of 10%. See
+// BlindRule in depth_clearance.hpp for the measurements behind it.
+//
+// Every 30 s it prints how much processor time it used, split into this
+// file's own loop and the camera library's threads.
+//
+// All the decisions (floor fit and its checks, strip and side readings,
+// camera-moved, finding the floor again) are in the runtime,
+// src/perception/depth_clearance.hpp, where they are tested on drawn scenes.
+// This file is the part that needs the camera.
 
 #include <OpenNI.h>
 
@@ -58,6 +88,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -67,18 +98,12 @@
 
 using namespace openni;
 using tb::control::ClearanceMessage;
-using tb::perception::Plane;
-using tb::perception::fit_floor;
+namespace perception = tb::perception;
 
 namespace {
 
-constexpr int kW = tb::perception::kDepthWidth;
-constexpr int kH = tb::perception::kDepthHeight;
-constexpr int kStep = tb::perception::kDepthStep;
-constexpr double kFocalPx = tb::perception::kDepthFocalPx;
-constexpr double kFloorBandM = tb::perception::kFloorBandM;
-constexpr int kWarmupFrames = 20;
-constexpr int kCalibrationFrames = 20;
+constexpr int kW = perception::kDepthWidth;
+constexpr int kH = perception::kDepthHeight;
 
 volatile std::sig_atomic_t g_stop = 0;
 volatile std::sig_atomic_t g_snapshot = 0;
@@ -106,6 +131,11 @@ int main(int argc, char** argv) {
     double max_height = 0.60;
     double side_width = 0.75;
     double side_range = 1.20;
+    double camera_height = 0.34;
+    double camera_tilt_down = 6.5;
+    bool propped = false;
+    bool want_colour = true;
+    std::string blind_rule = "floor-share";
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
@@ -115,18 +145,35 @@ int main(int argc, char** argv) {
         else if (arg == "--max-height" && i + 1 < argc) max_height = std::atof(argv[++i]);
         else if (arg == "--side-width" && i + 1 < argc) side_width = std::atof(argv[++i]);
         else if (arg == "--side-range" && i + 1 < argc) side_range = std::atof(argv[++i]);
+        else if (arg == "--camera-height" && i + 1 < argc) camera_height = std::atof(argv[++i]);
+        else if (arg == "--camera-tilt-down" && i + 1 < argc) camera_tilt_down = std::atof(argv[++i]);
+        else if (arg == "--propped") propped = true;
+        else if (arg == "--no-colour") want_colour = false;
+        else if (arg == "--blind-rule" && i + 1 < argc) blind_rule = argv[++i];
         else {
             std::fprintf(stderr, "usage: %s [--port N] [--out DIR] [--half-width M] "
                                  "[--stop-distance M] [--max-height M] [--side-width M] "
-                                 "[--side-range M]\n", argv[0]);
+                                 "[--side-range M] [--camera-height M] "
+                                 "[--camera-tilt-down DEG] [--propped] [--no-colour] "
+                                 "[--blind-rule floor-share|dark-stretch]\n", argv[0]);
             return 2;
         }
     }
-    tb::perception::ClearanceZones zones;
-    zones.half_width_m = half_width;
-    zones.max_height_m = max_height;
-    zones.side_width_m = side_width;
-    zones.side_range_m = side_range;
+    if (blind_rule != "floor-share" && blind_rule != "dark-stretch") {
+        std::fprintf(stderr, "--blind-rule is floor-share or dark-stretch\n");
+        return 2;
+    }
+    perception::WatcherConfig config;
+    config.zones.half_width_m = half_width;
+    config.zones.max_height_m = max_height;
+    config.zones.side_width_m = side_width;
+    config.zones.side_range_m = side_range;
+    config.stop_distance_m = stop_distance;
+    config.blind_rule = blind_rule == "dark-stretch" ? perception::BlindRule::DarkStretch
+                                                     : perception::BlindRule::FloorShare;
+    config.limits = propped ? perception::FloorLimits::propped(camera_height, camera_tilt_down)
+                            : perception::FloorLimits::mounted(camera_height, camera_tilt_down);
+    perception::ClearanceWatcher watcher(config);
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::signal(SIGINT, on_stop);
     std::signal(SIGTERM, on_stop);
@@ -150,11 +197,9 @@ int main(int argc, char** argv) {
         (void)::sendto(sock, &m, sizeof(m), 0, reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
     };
 
-    // Shares every frame with other processes through shared memory (the
-    // live viewer's bridge reads it). If that cannot be set up, or another
-    // program already publishes there, watching carries on without it.
+    // For the live viewer. The watcher works the same without it.
     tb::telemetry::CameraPublisher telemetry;
-    if (!telemetry.open()) std::printf("note: not sharing frames (shared memory /tb_depth, /tb_colour is not available)\n");
+    if (!telemetry.open()) std::printf("note: no telemetry for the live viewer (shared memory not available)\n");
 
     if (OpenNI::initialize() != STATUS_OK) {
         std::printf("initialize failed: %s\n", OpenNI::getExtendedError());
@@ -184,38 +229,59 @@ int main(int argc, char** argv) {
     }
     bool have_colour = false;
     mode.setPixelFormat(PIXEL_FORMAT_RGB888);
-    if (colour_stream.create(device, SENSOR_COLOR) == STATUS_OK &&
+    if (want_colour && colour_stream.create(device, SENSOR_COLOR) == STATUS_OK &&
         colour_stream.setVideoMode(mode) == STATUS_OK) {
         colour_stream.setMirroringEnabled(false);
         have_colour = colour_stream.start() == STATUS_OK;
     }
-    std::printf("depth streaming; colour %s\n", have_colour ? "streaming" : "NOT available");
+    std::printf("depth streaming; colour %s\n",
+                have_colour ? "streaming" : want_colour ? "NOT available" : "not asked for");
 
     std::vector<std::uint16_t> depth(kW * kH);
     std::vector<std::uint8_t> colour;
-    bool depth_seen = false;
-
-    // Calibration state
-    int frames = 0;
-    int fits = 0;
-    Plane sum;
-    Plane floor;
-    bool calibrated = false;
-    std::vector<std::uint16_t> floor_hits((kW / kStep) * (kH / kStep), 0);
-    std::vector<int> patch;  // indices into depth[] of pixels that showed floor in the strip
-    std::vector<double> patch_mm;                       // their distance at start-up
-    std::vector<double> floor_mm_sum(floor_hits.size(), 0.0);
-    double fit_height_min = 1e9, fit_height_max = -1e9;
-    std::vector<double> ratios;
 
     using clock = std::chrono::steady_clock;
     auto last_report = clock::now();
-    int clear_frames = 0, total_frames = 0, last_nearest = 0, last_reason = 0;
-    int last_left = 0, last_right = 0;
-    int moved_checks = 0;       // floor checks in a row that disagreed with start-up
-    bool camera_moved = false;  // latched
-    double height_now = 0.0, tilt_now = 0.0, floor_shift = 0.0;
-    double last_blank = 0.0;
+    auto last_no_floor_note = clock::now() - std::chrono::seconds(60);
+    int clear_frames = 0, total_frames = 0;
+    perception::WatcherOutput last;  // the latest decision, for snapshots
+
+    // Says what a calibration measured against what it may be.
+    auto print_fit_against_limits = [&]() {
+        const perception::Plane& fit = watcher.last_fit();
+        const perception::FloorLimits& l = watcher.limits();
+        if (watcher.have_last_fit()) {
+            std::printf("  the surface found is %.3f m below the camera, tilted %.1f deg down, "
+                        "roll %.1f deg\n",
+                        fit.camera_height_m(), -fit.tilt_up_deg(), fit.roll_deg());
+        }
+        std::printf("  the floor has to be %.2f to %.2f m below the camera, tilted %.1f to %.1f "
+                    "deg down%s\n",
+                    l.height_min_m, l.height_max_m, l.tilt_down_min_deg, l.tilt_down_max_deg,
+                    propped ? " (--propped)" : "");
+    };
+    auto print_floor = [&](const char* what) {
+        const perception::Plane& floor = watcher.floor();
+        std::printf("%s: camera %.3f m above it, tilted up %.1f deg, roll %.1f deg; "
+                    "%zu floor pixels ahead are watched\n",
+                    what, floor.camera_height_m(), floor.tilt_up_deg(), floor.roll_deg(),
+                    watcher.watched_pixels());
+        // TELEMETRY HOOK (floor): watcher.floor() (a, b, c) is new here, at
+        // start-up and again each time the floor is found again.
+        telemetry.set_floor(floor.a, floor.b, floor.c);
+    };
+
+    // Processor time: this thread's (the loop below) and the whole program's
+    // (which adds the camera library's threads).
+    auto cpu_seconds = [](clockid_t which) {
+        timespec t{};
+        ::clock_gettime(which, &t);
+        return static_cast<double>(t.tv_sec) + 1e-9 * static_cast<double>(t.tv_nsec);
+    };
+    auto load_from = clock::now();
+    double load_own = cpu_seconds(CLOCK_THREAD_CPUTIME_ID);
+    double load_all = cpu_seconds(CLOCK_PROCESS_CPUTIME_ID);
+    int load_frames = 0;
 
     VideoStream* streams[2] = {&depth_stream, &colour_stream};
     const int stream_count = have_colour ? 2 : 1;
@@ -229,6 +295,21 @@ int main(int argc, char** argv) {
         if (std::chrono::duration<double>(now - last_depth_time).count() > 0.2) {
             send_status(false, 4, 0);  // depth has gone quiet
         }
+        if (const double wall = std::chrono::duration<double>(now - load_from).count();
+            wall >= 30.0) {
+            const double own = cpu_seconds(CLOCK_THREAD_CPUTIME_ID);
+            const double all = cpu_seconds(CLOCK_PROCESS_CPUTIME_ID);
+            std::printf("processor: %.0f%% of one core over the last %.0f s (%.1f depth frames a "
+                        "second): %.0f%% in this program's own loop, %.0f%% in the camera "
+                        "library's threads\n",
+                        100.0 * (all - load_all) / wall, wall, load_frames / wall,
+                        100.0 * (own - load_own) / wall,
+                        100.0 * ((all - load_all) - (own - load_own)) / wall);
+            load_from = now;
+            load_own = own;
+            load_all = all;
+            load_frames = 0;
+        }
         if (st != STATUS_OK) continue;
 
         VideoFrameRef frame;
@@ -237,7 +318,7 @@ int main(int argc, char** argv) {
                 const auto* d = static_cast<const std::uint8_t*>(frame.getData());
                 colour.assign(d, d + frame.getDataSize());
                 // TELEMETRY HOOK (colour): `colour` holds the new 640x480 RGB frame.
-                if (frame.getDataSize() == kW * kH * 3) telemetry.publish_colour(colour.data(), kW, kH);
+                if (colour.size() == static_cast<std::size_t>(kW) * kH * 3) telemetry.publish_colour(colour.data(), kW, kH);
             }
             continue;
         }
@@ -249,11 +330,9 @@ int main(int argc, char** argv) {
         }
         std::memcpy(depth.data(), frame.getData(), depth.size() * 2);
         // TELEMETRY HOOK (depth): `depth` holds the new 640x480 frame, in mm.
-        // It carries the floor and the previous frame's verdict along with it.
-        telemetry.publish_depth(depth.data(), kW, kH, kFocalPx);
-        depth_seen = true;
+        telemetry.publish_depth(depth.data(), kW, kH, perception::kDepthFocalPx);
         last_depth_time = now;
-        ++frames;
+        ++load_frames;
 
         if (g_snapshot) {
             g_snapshot = 0;
@@ -272,151 +351,82 @@ int main(int argc, char** argv) {
             std::snprintf(text, sizeof(text),
                           "clear=%d reason=%d nearest_mm=%d left_mm=%d right_mm=%d "
                           "floor_blank_pct=%.0f\n",
-                          last_reason == 0 ? 1 : 0, last_reason, last_nearest, last_left, last_right,
-                          100.0 * last_blank);
+                          last.clear ? 1 : 0, last.reason, last.seen.nearest_mm, last.seen.left_mm,
+                          last.seen.right_mm, 100.0 * last.blank_share);
             write_file_atomically(out_dir + "/guard_status.txt", text, nullptr, 0);
             std::printf("snapshot written\n");
         }
 
-        // ---- Start-up: find the floor ----
-        if (!calibrated) {
-            send_status(false, 5, 0);  // 5 = still calibrating
-            telemetry.set_watcher(false, 5, 0);
-            if (frames <= kWarmupFrames) continue;
-            Plane p;
-            int used = 0;
-            double residual = 0.0;
-            if (fit_floor(depth.data(), p, used, residual) && residual < 0.02) {
-                sum.a += p.a; sum.b += p.b; sum.c += p.c;
-                ++fits;
-                fit_height_min = std::min(fit_height_min, -p.c / p.norm());
-                fit_height_max = std::max(fit_height_max, -p.c / p.norm());
-                for (int v = 0; v < kH; v += kStep) {
-                    for (int u = 0; u < kW; u += kStep) {
-                        const std::uint16_t mm = depth[v * kW + u];
-                        if (mm == 0) continue;
-                        const double z = mm / 1000.0;
-                        const double x = (u - (kW / 2 - 0.5)) * z / kFocalPx;
-                        const double y = ((kH / 2 - 0.5) - v) * z / kFocalPx;
-                        if (std::abs(x) <= half_width && z <= 2.5 &&
-                            std::abs(p.height_of(x, y, z)) <= kFloorBandM) {
-                            ++floor_hits[(v / kStep) * (kW / kStep) + u / kStep];
-                            floor_mm_sum[(v / kStep) * (kW / kStep) + u / kStep] += mm;
-                        }
-                    }
+        // ---- The decision for this frame ----
+        const perception::WatcherOutput out = watcher.add_frame(depth.data());
+        last = out;
+        // TELEMETRY HOOK (decision): `out` is what is sent for this frame.
+        telemetry.set_watcher(out.clear, out.reason, out.seen.nearest_mm, out.seen.left_mm, out.seen.right_mm);
+        send_status(out.clear, out.reason, out.seen.nearest_mm, out.seen.left_mm, out.seen.right_mm);
+
+        switch (out.event) {
+            case perception::WatcherEvent::None:
+                break;
+            case perception::WatcherEvent::FloorFound:
+                print_floor("floor found");
+                std::printf("watching a strip %.2f m wide, floor+%.2f to %.2f m, stop distance "
+                            "%.2f m; sides out to %.2f m from the centreline, up to %.2f m ahead\n",
+                            2 * half_width, perception::kFloorBandM, max_height, stop_distance,
+                            side_width, side_range);
+                std::printf("blind rule: %s\n", blind_rule.c_str());
+                break;
+            case perception::WatcherEvent::CannotStart:
+                std::printf("CANNOT START: %s\n", watcher.problem().c_str());
+                print_fit_against_limits();
+                std::printf("  Keep the robot and the area in front of it still and clear. If the "
+                            "camera was re-mounted, give --camera-height and --camera-tilt-down; "
+                            "if the robot is on a prop, --propped.\n");
+                exit_code = 3;
+                break;
+            case perception::WatcherEvent::CameraMoved:
+                std::printf("CAMERA MOVED: the watched floor now reads %+.0f%% %s than when the "
+                            "floor was found. Not clear until the floor is found again.\n",
+                            100.0 * out.floor_shift, out.floor_shift > 0 ? "farther" : "nearer");
+                break;
+            case perception::WatcherEvent::FloorFoundAgain:
+                print_floor("FLOOR FOUND AGAIN");
+                break;
+            case perception::WatcherEvent::FloorBack:
+                std::printf("FLOOR BACK: the watched floor reads as before again\n");
+                break;
+            case perception::WatcherEvent::StillNoFloor:
+                // Tried again and failed: say why, but not 1.5 times a second.
+                if (std::chrono::duration<double>(now - last_no_floor_note).count() >= 5.0) {
+                    std::printf("still no floor: %s\n", watcher.problem().c_str());
+                    print_fit_against_limits();
+                    last_no_floor_note = now;
                 }
-            }
-            if (frames < kWarmupFrames + kCalibrationFrames) continue;
-            if (fits < kCalibrationFrames / 2) {
-                std::printf("CANNOT START: no steady floor found in the depth image "
-                            "(%d good fits of %d frames)\n", fits, kCalibrationFrames);
-                exit_code = 3;
                 break;
-            }
-            floor.a = sum.a / fits; floor.b = sum.b / fits; floor.c = sum.c / fits;
-            const double height = -floor.c / floor.norm();
-            for (int v = 0; v < kH; v += kStep) {
-                for (int u = 0; u < kW; u += kStep) {
-                    const std::size_t cell = (v / kStep) * (kW / kStep) + u / kStep;
-                    if (floor_hits[cell] * 10 >= fits * 6) {
-                        patch.push_back(v * kW + u);
-                        patch_mm.push_back(floor_mm_sum[cell] / floor_hits[cell]);
-                    }
-                }
-            }
-            std::printf("floor found: camera %.3f m above it, tilted up %.1f deg, roll %.1f deg; "
-                        "%zu floor pixels ahead are watched\n",
-                        height, std::atan(-floor.a) * 180.0 / M_PI, std::atan(floor.b) * 180.0 / M_PI,
-                        patch.size());
-            if (fit_height_max - fit_height_min > 0.05) {
-                std::printf("CANNOT START: the view was changing during start-up (camera height "
-                            "measured between %.3f and %.3f m). Keep the robot and the area "
-                            "in front of it still.\n", fit_height_min, fit_height_max);
-                exit_code = 3;
-                break;
-            }
-            height_now = height;
-            tilt_now = std::atan(-floor.a) * 180.0 / M_PI;
-            if (height < 0.05 || height > 0.80 || patch.size() < 150) {
-                std::printf("CANNOT START: that does not look like a usable view of the floor\n");
-                exit_code = 3;
-                break;
-            }
-            std::printf("watching a strip %.2f m wide, floor+%.2f to %.2f m, stop distance %.2f m; "
-                        "sides out to %.2f m from the centreline, up to %.2f m ahead\n",
-                        2 * half_width, kFloorBandM, max_height, stop_distance, side_width,
-                        side_range);
-            // TELEMETRY HOOK (floor): `floor` (a, b, c) is final from here on.
-            telemetry.set_floor(floor.a, floor.b, floor.c);
-            calibrated = true;
-            continue;
         }
-
-        // ---- Every frame: is the strip ahead clear? ----
-        const tb::perception::FrameClearance seen =
-            tb::perception::analyse_frame(depth.data(), floor, zones);
-        const int valid = seen.valid;
-        const int total = seen.total;
-        const int nearest_mm = seen.nearest_mm;
-        int blank = 0;
-        for (int index : patch) if (depth[index] == 0) ++blank;
-        const double blank_share = static_cast<double>(blank) / static_cast<double>(patch.size());
-
-        // ---- Twice a second: is the camera still where it was? ----
-        if (frames % 15 == 0) {
-            ratios.clear();
-            for (std::size_t k = 0; k < patch.size(); ++k) {
-                const std::uint16_t mm = depth[patch[k]];
-                if (mm != 0) ratios.push_back(mm / patch_mm[k]);
-            }
-            if (ratios.size() * 10 >= patch.size() * 4) {  // enough floor in sight to judge
-                std::nth_element(ratios.begin(), ratios.begin() + ratios.size() / 2, ratios.end());
-                floor_shift = ratios[ratios.size() / 2] - 1.0;
-                const bool differs = std::abs(floor_shift) > 0.12;
-                moved_checks = differs ? std::min(moved_checks + 1, 2) : std::max(moved_checks - 1, 0);
-                if (moved_checks == 2 && !camera_moved) {
-                    camera_moved = true;
-                    std::printf("CAMERA MOVED: the watched floor now reads %+.0f%% %s than at "
-                                "start-up. Restart the watcher.\n", 100.0 * floor_shift,
-                                floor_shift > 0 ? "farther" : "nearer");
-                } else if (moved_checks == 0) {
-                    camera_moved = false;
-                }
-            }
-            // Too little floor in sight: the checks below cover that.
-        }
-
-        int reason = 0;
-        if (valid * 10 < total) reason = 3;
-        else if (nearest_mm != 0 && nearest_mm < stop_distance * 1000.0) reason = 1;
-        else if (blank_share > 0.5) reason = 2;
-        else if (camera_moved) reason = 7;
-        send_status(reason == 0, reason, nearest_mm, seen.left_mm, seen.right_mm);
-        telemetry.set_watcher(reason == 0, reason, nearest_mm, seen.left_mm, seen.right_mm);
+        if (exit_code != 0) break;
+        if (out.reason == perception::reason::kCalibrating) continue;  // nothing to report yet
 
         ++total_frames;
-        if (reason == 0) ++clear_frames;
-        last_nearest = nearest_mm;
-        last_left = seen.left_mm;
-        last_right = seen.right_mm;
-        last_reason = reason;
-        last_blank = blank_share;
+        if (out.clear) ++clear_frames;
         if (std::chrono::duration<double>(now - last_report).count() >= 1.0) {
+            const int r = out.reason;
             std::printf("%s  nearest in strip %s%d mm  room left %s%d mm, right %s%d mm  "
                         "watched floor blank %2.0f%%  depth valid %2.0f%%  "
-                        "(%d of %d frames clear)  floor shift %+.0f%%\n",
-                        reason == 0 ? "CLEAR  " : reason == 1 ? "BLOCKED" : reason == 2 ? "BLIND  " : reason == 7 ? "MOVED  " : "EMPTY  ",
-                        nearest_mm == 0 ? "none " : "", nearest_mm,
-                        seen.left_mm == 0 ? "open " : "", seen.left_mm,
-                        seen.right_mm == 0 ? "open " : "", seen.right_mm, 100.0 * blank_share,
-                        100.0 * valid / total, clear_frames, total_frames, 100.0 * floor_shift);
+                        "(%d of %d frames clear)  floor shift %+.0f%%  dark stretch %.0f%% of "
+                        "the limit\n",
+                        r == 0 ? "CLEAR  " : r == 1 ? "BLOCKED" : r == 2 ? "BLIND  " : r == 7 ? "MOVED  " : "EMPTY  ",
+                        out.seen.nearest_mm == 0 ? "none " : "", out.seen.nearest_mm,
+                        out.seen.left_mm == 0 ? "open " : "", out.seen.left_mm,
+                        out.seen.right_mm == 0 ? "open " : "", out.seen.right_mm,
+                        100.0 * out.blank_share, 100.0 * out.seen.valid / std::max(out.seen.total, 1),
+                        clear_frames, total_frames, 100.0 * out.floor_shift,
+                        100.0 * out.dark_stretch);
             last_report = now;
             clear_frames = total_frames = 0;
         }
     }
 
     send_status(false, 6, 0);  // 6 = watcher exiting
-    (void)depth_seen;
     depth_stream.stop();
     depth_stream.destroy();
     if (have_colour) {

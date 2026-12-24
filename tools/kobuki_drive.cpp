@@ -499,7 +499,26 @@ int main(int argc, char** argv) {
         if (!clearance.fresh(now)) return "nothing heard from the obstacle watcher";
         const control::ClearanceMessage& m = clearance.last();
         if (m.clear != 1) {
-            return format("obstacle ahead (watcher reason %d, nearest %d mm)", m.reason, m.nearest_mm);
+            namespace why = control::clearance_reason;
+            switch (m.reason) {
+                case why::kObstacleAhead:
+                    return format("obstacle ahead (nearest %d mm)", m.nearest_mm);
+                case why::kFloorHidden:
+                    return "the watcher's view of the floor is blocked close up";
+                case why::kImageEmpty:
+                    return "the watcher's depth image is empty";
+                case why::kNoFrames:
+                    return "the watcher is getting no depth frames";
+                case why::kCalibrating:
+                    return "the watcher is still finding the floor";
+                case why::kExiting:
+                    return "the watcher is exiting";
+                case why::kCameraMoved:
+                    return "the watcher has lost the floor (camera moved?) and is looking for it";
+                default:
+                    return format("the watcher says not clear (reason %d, nearest %d mm)", m.reason,
+                                  m.nearest_mm);
+            }
         }
         const auto limit = static_cast<int>(std::lround(side_min * 1000.0));
         if (limit > 0 && m.left_mm != 0 && m.left_mm < limit) {
