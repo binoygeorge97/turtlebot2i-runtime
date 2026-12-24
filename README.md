@@ -238,7 +238,7 @@ on either side.
 In simulation (`extras/astra_drive/drive_sim.sh`, robot model set up with the
 floor's faults: 46 mm/s shortfall, right wheel 2% long, 10% turn scrub) the
 floor drive's path of 9 steps and 5 turns ends within 2 cm and 0.4 degrees of
-where it was asked to. The old tool on the same simulated robot ends 25 cm
+where it was asked to. The old tool on the same simulated robot ends 28 cm
 and 15 degrees off (on the real floor it was about 6 degrees). Turns of 2 to
 90 degrees end within a degree, and four 20 cm steps sent in a row run as one
 0.8 m drive that never drops below 49 mm/s. **None of this has been on the
