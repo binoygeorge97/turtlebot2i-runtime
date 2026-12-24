@@ -44,10 +44,15 @@ controls.maxPolarAngle = Math.PI / 2 - 0.02;   // do not go under the floor
 controls.minDistance = 0.3;
 controls.maxDistance = 40;
 
-scene.add(new THREE.HemisphereLight(0xffffff, 0x2a3140, 1.7));
+const sky = new THREE.HemisphereLight(0xffffff, 0x2a3140, 1.7);
+sky.position.set(0, 0, 1);            // up is z here, not three.js's usual y
+scene.add(sky);
 const sun = new THREE.DirectionalLight(0xffffff, 1.6);
 sun.position.set(-2, -3, 6);
 scene.add(sun);
+const fill = new THREE.DirectionalLight(0xffffff, 0.7);   // so that a black robot's sides are not lost
+fill.position.set(3, 2, 1.5);
+scene.add(fill);
 
 // The panels cover the edges of the window, so the middle of the picture is
 // moved to the middle of the part that is left free.
@@ -90,6 +95,9 @@ const layers = {};   // name -> THREE.Object3D, toggled by the checkboxes
 const robot = buildRobot();
 layers.robot = robot.root;
 scene.add(robot.root);
+// Parts that are not fitted yet can be tried on from the Displays panel.
+layers.jetson = robot.parts.jetson;
+layers.arm = robot.parts.arm;
 
 // ---- Global map: one texture pixel per 5 cm cell ----------------------------------
 const map = {
@@ -342,7 +350,11 @@ function onDepth(view, buffer) {
   cloud.points.geometry.attributes.position.needsUpdate = true;
   cloud.points.geometry.attributes.color.needsUpdate = true;
 
-  robot.camera.position.set(...lens.toRobot(0, 0, 0));
+  // Raise and tilt the model's camera to what was measured. It keeps its own
+  // place fore-and-aft unless the bridge was told where the lens is.
+  const [lensForward, lensLeft, lensUp] = lens.toRobot(0, 0, 0);
+  if (lensForward !== 0 || lensLeft !== 0) { robot.camera.position.x = lensForward - 0.021; robot.camera.position.y = lensLeft; }
+  robot.camera.position.z = lensUp;
   robot.camera.rotation.y = -lens.tiltUp;
   updateCone(lens);
   setAvailable('cone', true);

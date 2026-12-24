@@ -174,11 +174,28 @@ camera, which needs the robot.
 
 ## The robot model
 
-`viewer/robot_model.js` builds the TurtleBot 2i from boxes and cylinders
-using its main real dimensions. It is a likeness, not CAD. The wheels turn
-at the measured wheel speeds, the camera sits at the height and tilt the
-watcher measured, and the arm is a proper chain of joints, ready to be posed
-from live joint angles once the arm is driven.
+`viewer/robot_model.js` builds this particular TurtleBot 2i from simple
+shapes, after photos of the real robot: the Kobuki base, the black
+perforated plates on their posts, the NUC on the base, the LiPo battery
+poking out at the front right, the USB hub and voltage display, the Astra
+looking out through the slot in its shelf, and the RealSense and Creative
+cameras on the top plate. It is a likeness, not CAD. Bought parts have their
+real sizes; where each one sits is read off the photos, so expect it to be
+right to a few centimetres. The Astra's shelf is set so that its lens comes
+33 cm above the floor, as measured.
+
+The wheels turn at the measured wheel speeds, and the Astra is raised and
+tilted to what the watcher measured.
+
+Two parts are not on the robot today and are hidden until you tick them
+under "Parts not fitted yet":
+
+- **Jetson case.** The finned aluminium case for the Jetson Xavier. There is
+  no room for it between the lower shelves in the model, so it is shown on
+  the top plate behind the cameras. To move it, change the one
+  `jetson.position.set(...)` line in `buildRobot()`.
+- **Arm.** The Pincher arm as a proper chain of joints, ready to be posed
+  from live joint angles once the arm is fitted and driven.
 
 ## Files
 
