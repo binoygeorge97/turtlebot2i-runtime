@@ -83,6 +83,15 @@ target_link_libraries(kobuki_monitor PRIVATE tb_kobuki)
 add_executable(kobuki_wheel_test tools/kobuki_wheel_test.cpp)
 target_link_libraries(kobuki_wheel_test PRIVATE tb_control)
 
+# The long-running drive program: keeps the base's connection open and
+# carries out short moves on request, with heading hold and accurate turns
+add_executable(kobuki_drive tools/kobuki_drive.cpp)
+target_link_libraries(kobuki_drive PRIVATE tb_control)
+
+# Sends one request to kobuki_drive and prints the answer. Links nothing
+# that can talk to the robot.
+add_executable(kobuki_drive_cmd tools/kobuki_drive_cmd.cpp)
+
 # ---------------------------------------------------------------------------
 # Tests:  ctest --output-on-failure   (or run ./unit_tests directly)
 # ---------------------------------------------------------------------------

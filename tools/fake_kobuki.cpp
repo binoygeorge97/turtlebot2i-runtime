@@ -30,6 +30,8 @@
 //   --wheels-up             report both wheel-drop sensors triggered
 //   --quiet                 do not print received commands
 //
+// kill -USR1 makes it print where the simulated robot really is right now.
+//
 // When it exits it prints how far each simulated wheel really went.
 
 #include <fcntl.h>
@@ -56,7 +58,9 @@ namespace {
 using namespace tb;
 
 volatile std::sig_atomic_t g_stop = 0;
+volatile std::sig_atomic_t g_report = 0;
 void on_signal(int) { g_stop = 1; }
+void on_report(int) { g_report = 1; }
 
 bool in_window(double t, double start) { return start >= 0 && t >= start && t < start + 1.0; }
 
@@ -111,6 +115,7 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
+    std::signal(SIGUSR1, on_report);
 
     sim::BaseModel robot(config);
     kobuki::FrameParser parser;
@@ -144,6 +149,12 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+        }
+        if (g_report) {
+            g_report = 0;
+            std::printf("truth: %.3f m ahead, %+.3f m to the left, heading %+.2f deg\n",
+                        robot.x_m(), robot.y_m(), robot.heading_deg());
+            std::fflush(stdout);
         }
         if (core::now_ns() < next_send) {
             continue;
