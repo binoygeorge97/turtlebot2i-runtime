@@ -73,6 +73,7 @@ tools/viewer_bridge.cpp    serves the live viewer (docs/viewer.md)
 tools/telemetry_sim.cpp    a pretend robot and camera for trying the viewer
 tools/drive_recorder.cpp   records drives for training (docs/recording.md)
 python/tb_recording.py     reads a recording in Python (Kaggle, Colab)
+python/check_recording.py  checks a recording with plain Python (runs on the NUC)
 viewer/                    the viewer's web page (runs in a browser on the laptop)
 tools/fake_kobuki.cpp      a simulated Kobuki on a pseudo terminal
 tools/kobuki_drive.cpp     the long-running drive program (moves on request)

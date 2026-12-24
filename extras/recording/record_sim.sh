@@ -29,7 +29,15 @@ sleep 1
 
 "$B/drive_recorder" --prefix "$prefix" --out "$out" --name sim --seconds "$seconds" "$@" || exit 1
 echo
-python3 "$repo/python/tb_recording.py" "$out/sim"
+# The check that needs nothing but Python (what runs on the robot) ...
+python3 "$repo/python/check_recording.py" "$out/sim"
 status=$?
+# ... and the fuller one that decodes every picture, where numpy is installed.
+if python3 -c "import numpy, PIL" 2>/dev/null; then
+    echo
+    python3 "$repo/python/tb_recording.py" "$out/sim" || status=1
+else
+    echo "(numpy or Pillow not installed: skipping the check that decodes the pictures)"
+fi
 [ "${KEEP:-0}" = 1 ] && echo "kept: $out/sim"
 exit $status

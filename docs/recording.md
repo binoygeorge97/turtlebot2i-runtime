@@ -34,9 +34,12 @@ Start it next to the drive program (`kobuki_drive`) and the Astra watcher
 (`astra_guard`), in any order. It waits for whichever is not running yet.
 
 ```bash
-./build/drive_recorder --out ~/recordings --cpu 3     # until Ctrl-C
+./build/drive_recorder --out ~/recordings                 # until Ctrl-C
 ./build/drive_recorder --out ~/recordings --seconds 60
+python3 python/check_recording.py ~/recordings/<name>     # is anything missing?
 ```
+
+The check needs nothing but Python, so it runs on the NUC as it is.
 
 It prints a line every 5 seconds and a summary at the end:
 
@@ -49,8 +52,16 @@ saved /home/turtlebot/recordings/20261224_215500
 ```
 
 `late` and `missed` should stay 0. The numbers above are from a development
-machine; the NUC's Celeron is slower, so read `cpu` and `jpeg` off the first
-recording made there.
+machine. On the NUC, with the robot standing still and the drive program,
+the watcher and the viewer all running, the first recordings measured:
+
+| | |
+|---|---|
+| Recorder's processor use | 26 to 40% of one core |
+| Compressing one picture | 25 to 38 ms on average, 46 ms at worst |
+| Frames late, control ticks missed | 0 and 0 |
+| Disk | 2.35 MB/s, about 8.5 GB an hour (real pictures compress less well than the simulator's) |
+| Drive program's tick timing, watcher's frame rate | unchanged |
 
 The drive program must be a build that includes `/tb_base_log` (this change
 adds it), so rebuild and restart it once. With an older one still running
@@ -66,11 +77,12 @@ miss ticks.
 | `--depth half\|full\|off` | `half` | 320x240 (every second pixel), 640x480, or no depth |
 | `--seconds N` | until stopped | Stop by itself after N seconds |
 | `--min-free-gb N` | 2 | Refuse to start, or stop cleanly, when the disk has less than this left |
-| `--cpu N` | not pinned | Keep the recorder on one core. Use one the control thread is not on (it uses core 1) |
+| `--cpu N` | not pinned | Keep the recorder on one core. Leave it out unless a core is known to be idle: the watcher is not pinned and uses most of a core, and a recorder pinned to the same one has to wait for it. Never core 1, which the control thread uses |
 | `--prefix NAME` | `tb` | Read `/NAME_base_log` etc. instead; matches `telemetry_sim` |
 
-Disk use at the defaults is about 1.8 MB/s, or 6.5 GB an hour: roughly
-0.3 MB/s of pictures and 1.5 MB/s of depth. `--depth off` leaves 1 GB an hour.
+Disk use at the defaults is about 2.4 MB/s on the robot, or 8.5 GB an hour:
+roughly 0.8 MB/s of pictures and 1.5 MB/s of depth. `--depth off` leaves
+about 3 GB an hour.
 
 ## What a recording contains
 
@@ -158,14 +170,17 @@ ahead = rec.commands_at(rec.frames["stamp_ns"] + 200_000_000)   # 200 ms later
 dataset = rec.torch_dataset(size=(160, 120))   # (picture, command) pairs for PyTorch
 ```
 
-Check a recording, on the robot or after copying it:
+Check a recording:
 
 ```bash
-python3 python/tb_recording.py ~/recordings/20261224_215500
+python3 python/check_recording.py ~/recordings/20261224_215500   # needs only Python: use this on the robot
+python3 python/tb_recording.py ~/recordings/20261224_215500      # also decodes every picture; needs numpy and Pillow
 ```
 
-It decodes every picture, looks for missing ticks and late frames, and ends
-with `OK: nothing missing` or a list of problems.
+Both look for missing ticks, late frames and pictures that are not whole,
+and end with `OK: nothing missing` or a list of problems. Add
+`--save-frame 10 frame10.jpg` to the first one to pull out a single picture
+and look at it.
 
 ## Getting recordings to Kaggle
 
