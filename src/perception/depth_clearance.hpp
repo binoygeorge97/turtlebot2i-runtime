@@ -7,12 +7,28 @@
 // the Astra) calls it for every frame.
 //
 //   fit_floor()       finds the floor plane in a frame, and from it the
-//                     camera's height and tilt. Done once, robot at rest.
+//                     camera's height and tilt.
+//   floor_problem()   says why a fitted plane cannot be the floor seen from
+//                     where the camera is mounted (nullptr = it can be).
 //   analyse_frame()   for one frame, given that plane:
 //                       * the nearest thing in the strip the robot would
 //                         drive through (its own width, floor up to its
 //                         height);
 //                       * how much room there is on each side of that strip.
+//   ClearanceWatcher  the whole decision, frame by frame: find the floor at
+//                     start-up, then clear / not clear with a reason, notice
+//                     when the camera or the scene it was calibrated on has
+//                     changed, and find the floor again by itself.
+//
+// Why the floor fit is checked. On the robot on 2026-12-24, propped up with a
+// bag in view, the fit settled on a surface 5.6 cm "below" the camera and the
+// watcher started with that as its floor. Everything else is measured from
+// the floor plane, so a wrong one makes the obstacle stop meaningless. When
+// the bag was taken away the watcher reported MOVED and stayed there until
+// it was restarted. Now a fit must look like the floor seen from the
+// camera's mounting (FloorLimits), most of the lower image must agree with
+// it, and after MOVED the watcher keeps looking for such a floor and carries
+// on by itself when it has one. Until then it says not clear.
 //
 // The side reading was added after the first floor drive (2026-12-24), where
 // the watcher only knew about the 50 cm strip straight ahead and the sides
@@ -35,6 +51,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 #include <vector>
 
 namespace tb::perception {
@@ -44,7 +62,8 @@ inline constexpr int kDepthHeight = 480;
 inline constexpr int kDepthStep = 2;            // every 2nd pixel each way is looked at
 inline constexpr double kDepthFocalPx = 570.3;  // Astra depth at 640x480
 inline constexpr double kFloorBandM = 0.05;     // within this of the floor counts as floor
-inline constexpr double kBinM = 0.05;           // distances are binned this finely
+inline constexpr double kBinM = 0.05;           // distances ahead are binned this finely
+inline constexpr double kSideBinM = 0.025;      // ... and distances to the side this finely
 inline constexpr int kAheadBins = 80;           // out to 4 m
 inline constexpr int kMinCluster = 12;          // pixels in one bin before it counts
 
@@ -71,8 +90,10 @@ struct Plane {
 
 // Least-squares floor fit on the lower part of one depth frame. False if
 // there is too little floor in view.
+// `points_seen`, if given, gets the number of points the fit started from, so
+// the caller can tell how much of the lower image the plane explains.
 inline bool fit_floor(const std::uint16_t* depth, Plane& out, int& points_used,
-                      double& residual_m) {
+                      double& residual_m, int* points_seen = nullptr) {
     struct P {
         double x, y, z;
     };
@@ -85,6 +106,7 @@ inline bool fit_floor(const std::uint16_t* depth, Plane& out, int& points_used,
             pts.push_back({pixel_x(u, z), pixel_y(v, z), z});
         }
     }
+    if (points_seen != nullptr) *points_seen = static_cast<int>(pts.size());
     Plane p;
     for (int pass = 0; pass < 4; ++pass) {
         if (pts.size() < 600) return false;
@@ -154,7 +176,7 @@ inline FrameClearance analyse_frame(const std::uint16_t* depth, const Plane& flo
                                     const ClearanceZones& zones) {
     constexpr int kMaxSideBins = 64;
     const int side_bins = std::clamp(
-        static_cast<int>(std::ceil((zones.side_width_m - zones.half_width_m) / kBinM)), 0,
+        static_cast<int>(std::ceil((zones.side_width_m - zones.half_width_m) / kSideBinM)), 0,
         kMaxSideBins);
     int ahead[kAheadBins] = {};
     int left[kMaxSideBins] = {};
@@ -177,7 +199,7 @@ inline FrameClearance analyse_frame(const std::uint16_t* depth, const Plane& flo
                 const int bin = static_cast<int>(z / kBinM);
                 if (bin < kAheadBins) ++ahead[bin];
             } else {
-                const int bin = static_cast<int>(beside / kBinM);
+                const int bin = static_cast<int>(beside / kSideBinM);
                 if (bin < side_bins) ++(x < 0.0 ? left : right)[bin];
             }
         }
@@ -192,7 +214,7 @@ inline FrameClearance analyse_frame(const std::uint16_t* depth, const Plane& flo
     auto nearest_side = [&](const int* bins) {
         for (int k = 0; k < side_bins; ++k) {
             if (bins[k] >= kMinCluster) {
-                return static_cast<int>(std::lround((zones.half_width_m + k * kBinM) * 1000.0));
+                return static_cast<int>(std::lround((zones.half_width_m + k * kSideBinM) * 1000.0));
             }
         }
         return 0;
@@ -201,5 +223,388 @@ inline FrameClearance analyse_frame(const std::uint16_t* depth, const Plane& flo
     out.right_mm = nearest_side(right);
     return out;
 }
+
+// ---- Is that plane the floor? -----------------------------------------------
+
+// What the floor must look like from where the camera sits on the robot.
+//
+// The camera is fixed to the robot, so with the wheels on the floor the floor
+// is always in the same place in the camera's view. Measured on 2026-12-24:
+// 0.33 m (tape) to 0.34 m (fit) high, tilted 6.5 degrees down. The defaults
+// are that mounting with a small margin, on purpose: from depth alone, "the
+// camera was moved" and "the ground ahead is at another level" look the
+// same. Only a surface where the floor has to be is taken for the floor, so
+// a platform or a drop of more than 5 cm can never be adopted as the new
+// floor after a change of view. (5 cm is also the floor band: anything lower
+// than that is not an obstacle to begin with.) The margin is a little wider
+// than what sets off the camera-moved check (about 4 cm or 3 degrees), so a
+// small knock is noticed and then taken up by a new fit.
+//
+// If the camera is re-mounted or re-tilted, these numbers must follow
+// (astra_guard --camera-height / --camera-tilt-down). propped() is for the
+// robot standing on a prop with its wheels in the air, where it cannot drive
+// into anything and the floor is further away by the height of the prop.
+struct FloorLimits {
+    double height_min_m = 0.29;   // 0.34 m +- 5 cm
+    double height_max_m = 0.39;
+    double tilt_down_min_deg = 2.5;   // 6.5 degrees +- 4
+    double tilt_down_max_deg = 10.5;
+    double roll_max_deg = 5.0;
+    double residual_max_m = 0.02;
+    // Share of the lower image's points that must lie on the plane. A bag or
+    // a box filling the view leaves a plane that few points agree with.
+    double min_inlier_share = 0.5;
+    // Over the frames of one calibration the camera height may differ by this.
+    double height_spread_max_m = 0.05;
+    int frames = 20;        // frames per calibration
+    int min_patch = 150;    // watched floor pixels needed in the strip
+
+    // The mounting given by its height and tilt, each with a margin.
+    static FloorLimits mounted(double height_m, double tilt_down_deg, double height_margin_m = 0.05,
+                               double tilt_margin_deg = 4.0) noexcept {
+        FloorLimits l;
+        l.height_min_m = height_m - height_margin_m;
+        l.height_max_m = height_m + height_margin_m;
+        l.tilt_down_min_deg = tilt_down_deg - tilt_margin_deg;
+        l.tilt_down_max_deg = tilt_down_deg + tilt_margin_deg;
+        return l;
+    }
+    // Wheels in the air on a prop up to about 25 cm high.
+    static FloorLimits propped() noexcept {
+        FloorLimits l;
+        l.height_min_m = 0.25;
+        l.height_max_m = 0.60;
+        l.tilt_down_min_deg = 2.0;
+        l.tilt_down_max_deg = 20.0;
+        return l;
+    }
+};
+
+// nullptr if the plane can be the floor; otherwise what is wrong with it.
+inline const char* floor_problem(const Plane& p, const FloorLimits& limits) noexcept {
+    const double height = p.camera_height_m();
+    const double tilt_down = -p.tilt_up_deg();
+    if (height < limits.height_min_m) return "the surface found is nearer to the camera than the floor can be";
+    if (height > limits.height_max_m) return "the surface found is further from the camera than the floor can be";
+    if (tilt_down < limits.tilt_down_min_deg) return "the surface found is tilted less than the floor can be";
+    if (tilt_down > limits.tilt_down_max_deg) return "the surface found is tilted more than the floor can be";
+    if (std::abs(p.roll_deg()) > limits.roll_max_deg) return "the surface found is tilted sideways";
+    return nullptr;
+}
+
+// ---- The watcher's decision, frame by frame ----------------------------------
+
+struct WatcherConfig {
+    ClearanceZones zones;
+    FloorLimits limits;
+    double stop_distance_m = 0.80;
+    int warmup_frames = 20;          // frames skipped while the camera settles
+    // The camera has moved when, on two checks in a row, the watched floor
+    // reads this much nearer or farther than at calibration (median, as a
+    // share) ...
+    double moved_shift = 0.12;
+    // ... and hardly any of it still reads as it did. A camera that moved
+    // shifts every floor pixel; a box or a wall in the strip shifts only the
+    // pixels it covers and leaves the rest where they were, and that is an
+    // obstacle, not a move.
+    double unchanged_band = 0.06;        // "reads as it did": within this share
+    double unchanged_share_max = 0.25;   // moved only if fewer than this are unchanged
+    int check_every_frames = 15;     // twice a second at 30 Hz
+};
+
+// Reason codes, as sent in ClearanceMessage::reason. 0 = clear.
+namespace reason {
+inline constexpr int kClear = 0;
+inline constexpr int kObstacleAhead = 1;
+inline constexpr int kFloorHidden = 2;
+inline constexpr int kImageEmpty = 3;
+inline constexpr int kCalibrating = 5;
+inline constexpr int kCameraMoved = 7;
+}  // namespace reason
+
+enum class WatcherEvent {
+    None,
+    FloorFound,       // start-up calibration succeeded: watching begins
+    CannotStart,      // start-up calibration failed: see problem(); nothing more will happen
+    CameraMoved,      // the watched floor no longer reads as it did: not clear from now on
+    FloorFoundAgain,  // a new floor was found after CameraMoved: watching resumes
+    FloorBack,        // the watched floor reads as before again: watching resumes
+    StillNoFloor,     // an attempt to find the floor again failed: see problem()
+};
+
+struct WatcherOutput {
+    bool clear = false;
+    int reason = reason::kCalibrating;
+    FrameClearance seen;        // valid once calibrated
+    double blank_share = 0.0;   // share of the watched floor pixels with no reading
+    double floor_shift = 0.0;   // watched floor now / at calibration, minus 1
+    WatcherEvent event = WatcherEvent::None;
+};
+
+class ClearanceWatcher {
+public:
+    explicit ClearanceWatcher(WatcherConfig config = {})
+        : config_(config),
+          hits_((kDepthWidth / kDepthStep) * (kDepthHeight / kDepthStep), 0),
+          mm_sum_(hits_.size(), 0.0) {}
+
+    // Feed every depth frame (640x480, millimetres, 0 = no reading).
+    WatcherOutput add_frame(const std::uint16_t* depth) {
+        WatcherOutput out;
+        ++frames_;
+        if (state_ == State::Failed) return out;
+
+        if (state_ == State::Starting) {
+            if (frames_ <= config_.warmup_frames) return out;
+            switch (calibrate(depth)) {
+                case Calibration::NeedMore:
+                    break;
+                case Calibration::Done:
+                    state_ = State::Watching;
+                    out.event = WatcherEvent::FloorFound;
+                    break;
+                case Calibration::Failed:
+                    state_ = State::Failed;
+                    out.event = WatcherEvent::CannotStart;
+                    break;
+            }
+            return out;
+        }
+
+        out.seen = analyse_frame(depth, floor_, config_.zones);
+        int blank = 0;
+        for (int index : patch_) {
+            if (depth[index] == 0) ++blank;
+        }
+        out.blank_share = static_cast<double>(blank) / static_cast<double>(patch_.size());
+
+        // ---- Twice a second: does the watched floor still read as it did? ----
+        if (frames_ % config_.check_every_frames == 0) {
+            ratios_.clear();
+            for (std::size_t k = 0; k < patch_.size(); ++k) {
+                const std::uint16_t mm = depth[patch_[k]];
+                if (mm != 0) ratios_.push_back(mm / patch_mm_[k]);
+            }
+            if (ratios_.size() * 10 >= patch_.size() * 4) {  // enough floor in sight to judge
+                std::size_t unchanged = 0;
+                for (double r : ratios_) {
+                    if (std::abs(r - 1.0) <= config_.unchanged_band) ++unchanged;
+                }
+                std::nth_element(ratios_.begin(), ratios_.begin() + ratios_.size() / 2,
+                                 ratios_.end());
+                floor_shift_ = ratios_[ratios_.size() / 2] - 1.0;
+                const bool differs =
+                    std::abs(floor_shift_) > config_.moved_shift &&
+                    static_cast<double>(unchanged) <
+                        config_.unchanged_share_max * static_cast<double>(ratios_.size());
+                moved_checks_ = differs ? std::min(moved_checks_ + 1, 2)
+                                        : std::max(moved_checks_ - 1, 0);
+                if (moved_checks_ == 2 && state_ == State::Watching) {
+                    state_ = State::Moved;
+                    begin_calibration();
+                    out.event = WatcherEvent::CameraMoved;
+                } else if (moved_checks_ == 0 && state_ == State::Moved) {
+                    state_ = State::Watching;
+                    out.event = WatcherEvent::FloorBack;
+                }
+            }
+            // Too little floor in sight: the checks below cover that.
+        }
+        out.floor_shift = floor_shift_;
+
+        // ---- After a move: look for the floor again, on every frame ----
+        if (state_ == State::Moved && out.event == WatcherEvent::None) {
+            switch (calibrate(depth)) {
+                case Calibration::NeedMore:
+                    break;
+                case Calibration::Done:
+                    state_ = State::Watching;
+                    moved_checks_ = 0;
+                    floor_shift_ = 0.0;
+                    out.floor_shift = 0.0;
+                    out.event = WatcherEvent::FloorFoundAgain;
+                    break;
+                case Calibration::Failed:
+                    begin_calibration();
+                    out.event = WatcherEvent::StillNoFloor;
+                    break;
+            }
+            if (state_ == State::Watching) {
+                // Judge this frame against the new floor from the next frame on.
+                out.reason = reason::kCameraMoved;
+                return out;
+            }
+        }
+
+        if (out.seen.valid * 10 < out.seen.total) {
+            out.reason = reason::kImageEmpty;
+        } else if (out.seen.nearest_mm != 0 &&
+                   out.seen.nearest_mm < config_.stop_distance_m * 1000.0) {
+            out.reason = reason::kObstacleAhead;
+        } else if (out.blank_share > 0.5) {
+            out.reason = reason::kFloorHidden;
+        } else if (state_ == State::Moved) {
+            out.reason = reason::kCameraMoved;
+        } else {
+            out.reason = reason::kClear;
+        }
+        out.clear = out.reason == reason::kClear;
+        return out;
+    }
+
+    bool watching() const noexcept { return state_ == State::Watching; }
+    bool failed() const noexcept { return state_ == State::Failed; }
+    bool camera_moved() const noexcept { return state_ == State::Moved; }
+    const Plane& floor() const noexcept { return floor_; }
+    std::size_t watched_pixels() const noexcept { return patch_.size(); }
+    // Why the last calibration failed, as a sentence.
+    const std::string& problem() const noexcept { return problem_; }
+    // The last surface a calibration looked at, accepted or not, so a
+    // refusal can say what it measured.
+    const Plane& last_fit() const noexcept { return last_fit_; }
+    bool have_last_fit() const noexcept { return have_last_fit_; }
+    const FloorLimits& limits() const noexcept { return config_.limits; }
+
+private:
+    enum class State { Starting, Watching, Moved, Failed };
+    enum class Calibration { NeedMore, Done, Failed };
+
+    void begin_calibration() {
+        cal_frames_ = 0;
+        cal_fits_ = 0;
+        cal_sum_ = Plane{};
+        cal_height_min_ = 1e9;
+        cal_height_max_ = -1e9;
+        cal_reject_ = nullptr;
+        have_last_fit_ = false;
+        std::fill(hits_.begin(), hits_.end(), std::uint16_t{0});
+        std::fill(mm_sum_.begin(), mm_sum_.end(), 0.0);
+    }
+
+    // One frame of a calibration. On Done, floor_ and the watched pixels are
+    // replaced; on anything else they are left as they were.
+    Calibration calibrate(const std::uint16_t* depth) {
+        const FloorLimits& limits = config_.limits;
+        if (cal_frames_ == 0) begin_calibration();
+        ++cal_frames_;
+
+        Plane p;
+        int used = 0;
+        int seen = 0;
+        double residual = 0.0;
+        if (!fit_floor(depth, p, used, residual, &seen)) {
+            cal_reject_ = "too little of the lower image has a depth reading";
+        } else if (residual >= limits.residual_max_m) {
+            cal_reject_ = "the lower image is not flat";
+        } else if (used < limits.min_inlier_share * seen) {
+            cal_reject_ = "most of the lower image is not floor (something is in the way)";
+        } else if (const char* why = floor_problem(p, limits)) {
+            cal_reject_ = why;
+            last_fit_ = p;
+            have_last_fit_ = true;
+        } else {
+            cal_sum_.a += p.a;
+            cal_sum_.b += p.b;
+            cal_sum_.c += p.c;
+            ++cal_fits_;
+            cal_height_min_ = std::min(cal_height_min_, p.camera_height_m());
+            cal_height_max_ = std::max(cal_height_max_, p.camera_height_m());
+            for (int v = 0; v < kDepthHeight; v += kDepthStep) {
+                for (int u = 0; u < kDepthWidth; u += kDepthStep) {
+                    const std::uint16_t mm = depth[v * kDepthWidth + u];
+                    if (mm == 0) continue;
+                    const double z = mm / 1000.0;
+                    const double x = pixel_x(u, z);
+                    if (std::abs(x) <= config_.zones.half_width_m && z <= 2.5 &&
+                        std::abs(p.height_of(x, pixel_y(v, z), z)) <= kFloorBandM) {
+                        const std::size_t cell =
+                            (v / kDepthStep) * (kDepthWidth / kDepthStep) + u / kDepthStep;
+                        ++hits_[cell];
+                        mm_sum_[cell] += mm;
+                    }
+                }
+            }
+        }
+        if (cal_frames_ < limits.frames) return Calibration::NeedMore;
+
+        // ---- All frames in: is there a floor? ----
+        const int frames = cal_frames_;
+        cal_frames_ = 0;  // the next call starts a new calibration
+        char text[320];
+        if (cal_fits_ < frames / 2) {
+            std::snprintf(text, sizeof(text),
+                          "no floor found in the depth image (%d usable frames of %d): %s", cal_fits_,
+                          frames, cal_reject_ != nullptr ? cal_reject_ : "no reason recorded");
+            problem_ = text;
+            return Calibration::Failed;
+        }
+        if (cal_height_max_ - cal_height_min_ > limits.height_spread_max_m) {
+            std::snprintf(text, sizeof(text),
+                          "the view was changing (camera height measured between %.3f and %.3f m); "
+                          "keep the robot and the area in front of it still",
+                          cal_height_min_, cal_height_max_);
+            problem_ = text;
+            return Calibration::Failed;
+        }
+        Plane mean;
+        mean.a = cal_sum_.a / cal_fits_;
+        mean.b = cal_sum_.b / cal_fits_;
+        mean.c = cal_sum_.c / cal_fits_;
+        if (const char* why = floor_problem(mean, limits)) {
+            problem_ = why;
+            return Calibration::Failed;
+        }
+        last_fit_ = mean;
+        have_last_fit_ = true;
+        std::vector<int> patch;
+        std::vector<double> patch_mm;
+        for (int v = 0; v < kDepthHeight; v += kDepthStep) {
+            for (int u = 0; u < kDepthWidth; u += kDepthStep) {
+                const std::size_t cell =
+                    (v / kDepthStep) * (kDepthWidth / kDepthStep) + u / kDepthStep;
+                if (hits_[cell] * 10 >= cal_fits_ * 6) {
+                    patch.push_back(v * kDepthWidth + u);
+                    patch_mm.push_back(mm_sum_[cell] / hits_[cell]);
+                }
+            }
+        }
+        if (static_cast<int>(patch.size()) < limits.min_patch) {
+            std::snprintf(text, sizeof(text),
+                          "too little floor is in view in the strip ahead (%zu pixels, need %d)",
+                          patch.size(), limits.min_patch);
+            problem_ = text;
+            return Calibration::Failed;
+        }
+        floor_ = mean;
+        patch_.swap(patch);
+        patch_mm_.swap(patch_mm);
+        problem_.clear();
+        return Calibration::Done;
+    }
+
+    WatcherConfig config_;
+    State state_ = State::Starting;
+    long frames_ = 0;
+
+    Plane floor_;
+    std::vector<int> patch_;        // indices into the frame of the watched floor pixels
+    std::vector<double> patch_mm_;  // their distance at calibration
+    std::vector<double> ratios_;
+    int moved_checks_ = 0;
+    double floor_shift_ = 0.0;
+    std::string problem_;
+    Plane last_fit_;
+    bool have_last_fit_ = false;
+
+    // The calibration in progress.
+    int cal_frames_ = 0;
+    int cal_fits_ = 0;
+    Plane cal_sum_;
+    double cal_height_min_ = 1e9;
+    double cal_height_max_ = -1e9;
+    const char* cal_reject_ = nullptr;
+    std::vector<std::uint16_t> hits_;
+    std::vector<double> mm_sum_;
+};
 
 }  // namespace tb::perception

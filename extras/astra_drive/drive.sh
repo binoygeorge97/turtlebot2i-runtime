@@ -26,6 +26,13 @@
 # the stop key) keeps the robot locked until "release".
 #
 # WHERE=up drive.sh start   makes it a wheels-up session (default is the floor).
+# The watcher and the drive program are both told, so "end" the session
+# before putting the robot down or picking it up, and "start" again.
+#
+# The watcher only starts if it finds the floor where it has to be for the
+# camera's mounting (0.34 m below it, 6.5 degrees down; on a prop anything
+# from 0.25 to 0.60 m). If the camera is re-mounted, add --camera-height and
+# --camera-tilt-down to the astra_guard line below.
 B=~/turtlebot2i-runtime-wip/build
 G=~/orbbec-openni/guard
 D=~/tools/drive
@@ -37,7 +44,9 @@ CMD_PORT=47801   # and the drive program takes requests here
 BUDGET_S=60
 mkdir -p $D
 watcher_pid() { pgrep -x astra_guard; }
-drive_pid() { pgrep -x kobuki_drive | head -1; }
+# -o: the oldest one. The stop guard is a child with the same name, and a
+# pipe through head would always succeed, running or not.
+drive_pid() { pgrep -o -x kobuki_drive; }
 ask() { $B/kobuki_drive_cmd --port $CMD_PORT "$@"; }
 look() {
   local p; p=$(watcher_pid) || { echo "watcher is not running"; return 1; }
@@ -51,10 +60,12 @@ case "$1" in
   start)
     if watcher_pid >/dev/null; then echo "watcher already running"; else
       cd $G || exit 1
-      setsid nohup ./astra_guard --out $G --port $PORT > $D/guard.log 2>&1 < /dev/null &
+      # On a prop the floor is further from the camera than it can be on the floor.
+      PROPPED=; [ "$WHERE" = up ] && PROPPED=--propped
+      setsid nohup ./astra_guard --out $G --port $PORT $PROPPED > $D/guard.log 2>&1 < /dev/null &
       sleep 5
     fi
-    grep -E "floor found|watching|CANNOT" $D/guard.log; tail -1 $D/guard.log
+    grep -E -A2 "floor found|watching|CANNOT" $D/guard.log | head -8; tail -1 $D/guard.log
     watcher_pid >/dev/null || { echo "WATCHER DID NOT START"; exit 1; }
     if drive_pid >/dev/null; then echo "drive program already running"; else
       PLACE="--on-floor"; [ "$WHERE" = up ] && PLACE="--wheels-off-floor"
@@ -99,5 +110,5 @@ case "$1" in
     [ "$1" = fwd ] && watcher_pid >/dev/null && tail -1 $D/guard.log
     exit $RC
     ;;
-  *) sed -n '2,27p' "$0"; exit 2;;
+  *) sed -n '2,34p' "$0"; exit 2;;
 esac

@@ -3,11 +3,17 @@
 # and a fake obstacle watcher. No robot, no camera.
 #
 #   drive_sim.sh            all scenarios
-#   drive_sim.sh path       just the one named (path, small, rolling, stops, locks)
+#   drive_sim.sh path       just the one named (path, small, rolling, stops, locks, watcher)
+#
+# "watcher" runs the real astra_guard program, built against a stand-in for
+# the camera SDK that plays drawn scenes (sim/OpenNI.h), together with
+# kobuki_drive. It needs this folder as it is in the repository.
 #
 # B = the runtime's build folder (default: the robot's layout).
+# SRC = the runtime's src folder (default: next to this folder, else the robot's layout).
 B=${B:-~/turtlebot2i-runtime-wip/build}
 HERE=$(cd "$(dirname "$0")" && pwd)
+SRC=${SRC:-$HERE/../../src}; [ -d "$SRC" ] || SRC=~/turtlebot2i-runtime-wip/src
 W=$(mktemp -d /tmp/drive_sim.XXXXXX)
 CP=47998   # watcher port
 DP=47997   # command port
@@ -136,9 +142,62 @@ locks() {
   $B/kobuki_drive --port /dev/null --on-floor 2>&1 | sed 's/^/  /'
 }
 
+# ---- The real watcher program on drawn scenes --------------------------------
+# A scene line is: FRAMES CAMERA_HEIGHT TILT_DOWN [X0 X1 Z0 Z1 HEIGHT]...  (30 frames = 1 s)
+wworld() {  # wworld "scene lines" "watcher options" "fake options" "drive options"
+  rm -f $W/stop $W/armed; touch $W/armed
+  printf '%b' "$1" > $W/scene.txt
+  $B/fake_kobuki --quiet $3 > $W/fake.out 2>&1 & FP=$!
+  TB_FAKE_ASTRA=$W/scene.txt $W/astra_guard_sim --port $CP --out $W $2 > $W/guard.out 2>&1 & WP=$!
+  sleep 0.4
+  PTS=$(grep -o '/dev/pts/[0-9]*' $W/fake.out)
+  $B/kobuki_drive --port $PTS --clear-port $CP --cmd-port $DP \
+      --stop-file $W/stop --armed-file $W/armed $4 > $W/drive.out 2>&1 & DR=$!
+  sleep 2.2
+}
+wlog() { grep -vE "^(CLEAR|BLOCKED|BLIND|MOVED|EMPTY|depth streaming)" $W/guard.out | sed 's/^/  watcher: /'; }
+wlast() { sleep 1.1; echo "  watcher: $(tail -1 $W/guard.out)"; }  # it reports once a second
+
+watcher() {
+  g++ -std=c++17 -O2 -I$HERE/sim -I$SRC $HERE/astra_guard.cpp -o $W/astra_guard_sim || { echo "could not build the watcher"; return 1; }
+  FLOORCAM="0.34 6.5"
+
+  title "watcher a: clear floor; a box appears 70 cm ahead during the second move; then it is taken away"
+  wworld "330 $FLOORCAM\n150 $FLOORCAM -0.15 0.15 0.70 0.90 0.30\n9000 $FLOORCAM\n" "" "$FLOOR" "--on-floor"
+  c fwd 0.20; c fwd 0.20; wlast; c fwd 0.05; sleep 6; c fwd 0.10; wlog; end
+
+  title "watcher b: a table leg 28 cm to the left of the path"
+  wworld "9000 $FLOORCAM -0.33 -0.28 0.85 0.90 0.60\n" "" "$FLOOR" "--on-floor"
+  c fwd 0.10; c status | grep -o "watcher=.*"; c turn -10; end
+
+  title "watcher c: an aisle with 45 cm on the left and 60 cm on the right is fine"
+  wworld "9000 $FLOORCAM -0.55 -0.45 0 4 1.0  0.60 0.70 0 4 0.5\n" "" "$FLOOR" "--on-floor"
+  c fwd 0.10; c status | grep -o "watcher=.*"; end
+
+  title "watcher d: the robot's case. Propped up, a big bag in view at start-up, as on 2026-12-24"
+  wworld "9000 0.43 6.5 -1.5 1.5 0.3 3.0 0.31\n" "--propped" "--wheels-up" "--wheels-off-floor"
+  wlog; echo "  watcher exit code: $(wait $WP; echo $?)"; WP=; c fwd 0.10; end
+
+  title "watcher e: started on a lower bag that passes for the floor; the bag is taken away; no restart"
+  wworld "240 0.43 6.5 -1.5 1.5 0.3 3.0 0.10\n9000 0.43 6.5\n" "--propped" "--wheels-up" "--wheels-off-floor"
+  c fwd 0.05; sleep 3.4; wlast; c fwd 0.05; sleep 1.5; c fwd 0.05; wlog; end
+
+  title "watcher f: on the floor but told nothing, with the robot really on a 10 cm prop"
+  wworld "9000 0.44 6.5\n" "" "$FLOOR" "--on-floor"
+  wlog; c fwd 0.10; end
+
+  title "watcher g: camera knocked 3.5 degrees down (taken up by itself), then knocked right out of place"
+  wworld "240 $FLOORCAM\n240 0.34 10.0\n9000 0.34 17.0\n" "" "$FLOOR" "--on-floor"
+  c fwd 0.05; sleep 6; c fwd 0.05; sleep 5; c fwd 0.05; sleep 6; wlog; end
+
+  title "watcher h: the robot has turned to face a platform 8 cm high that fills its view"
+  wworld "240 $FLOORCAM\n9000 $FLOORCAM -2 2 0.3 4 0.08\n" "" "$FLOOR" "--on-floor"
+  c fwd 0.05; sleep 8; c fwd 0.05; wlog | tail -4; end
+}
+
 case "$1" in
-  '') path; small; rolling; stops; locks ;;
-  path|small|rolling|stops|locks) "$1" ;;
+  '') path; small; rolling; stops; locks; watcher ;;
+  path|small|rolling|stops|locks|watcher) "$1" ;;
   *) sed -n '2,8p' "$0"; exit 2 ;;
 esac
 sleep 0.3
