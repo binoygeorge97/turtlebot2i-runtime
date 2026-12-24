@@ -58,6 +58,28 @@ the prop's height is not known; there the watcher only keeps the wheels from
 spinning at a blocked view. So end the session before the robot goes down on
 the floor, and start it again there.
 
+Two more findings from that day are open:
+
+- **The carpet reads blind.** Where the floor drive ended, 52 to 59% of the
+  watched floor had no depth reading with nothing in the way (the limit is
+  50%), and a recorded drive stopped itself for it after 1.07 m. The dark
+  stripes of the carpet return too little infrared at the camera's shallow
+  angle. Tilting the camera down (it now fits as 4.4 degrees down, 0.340 m
+  up) helped in one place and not in another, so the rule itself has to
+  tell carpet dropout from a blocked view. That is not done here: the limit
+  and the rule are unchanged. What is done: the mounting is given to the
+  watcher as `CAM_HEIGHT` and `CAM_TILT` in `drive.sh` (`--camera-height`,
+  `--camera-tilt-down`), it will not start more than 4 degrees or 5 cm off
+  them and says what it measured, and the floor fit takes its image rows
+  from the mounting, so a camera tilted well down (where the lowest rows
+  are nearer than the 0.6 m the Astra can measure) still fits.
+- **The watcher used 94 to 97% of one core.** Its own arithmetic is about
+  0.3 ms a frame (1% of a core on the machine this was written on), so the
+  load should be in the camera library's threads. Every 30 s the watcher now
+  prints its processor use split into its own loop and the library's
+  threads, and `--no-colour` turns the colour stream off to see what that
+  costs. Nothing is cut yet: that waits for those numbers from the robot.
+
 These watcher changes have run on drawn scenes only (unit tests, and the
 real watcher program through `sim/OpenNI.h`), never with the camera. On the
 robot the watcher has to be rebuilt (`guard_build.sh`).
