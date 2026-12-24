@@ -161,7 +161,7 @@ WebServer::~WebServer() {
     if (listen_fd_ >= 0) ::close(listen_fd_);
 }
 
-bool WebServer::start(int port, std::string files_dir) {
+bool WebServer::start(int port, std::string files_dir, bool loopback_only) {
     files_dir_ = std::move(files_dir);
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) {
@@ -172,7 +172,7 @@ bool WebServer::start(int port, std::string files_dir) {
     ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_addr.s_addr = htonl(loopback_only ? INADDR_LOOPBACK : INADDR_ANY);
     address.sin_port = htons(static_cast<std::uint16_t>(port));
     if (::bind(listen_fd_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
         ::listen(listen_fd_, 8) != 0) {
@@ -244,8 +244,20 @@ void WebServer::accept_new() {
 }
 
 void WebServer::drop(Connection& c) {
-    if (c.fd >= 0) ::close(c.fd);
+    if (c.fd < 0) return;
+    ::close(c.fd);
     c.fd = -1;
+    if (c.websocket && on_closed_) on_closed_(c.id);
+}
+
+void WebServer::close_viewer(int viewer_id) {
+    // What is already queued for the viewer (the reason, say) is sent first.
+    // The entry itself is removed at the end of poll().
+    for (Connection& c : connections_) {
+        if (c.fd < 0 || c.id != viewer_id) continue;
+        c.close_after_send = true;
+        write_to(c);
+    }
 }
 
 void WebServer::read_from(Connection& c) {
@@ -325,6 +337,17 @@ void WebServer::handle_http(Connection& c) {
 
     const std::string_view key = header_value(view, "Sec-WebSocket-Key");
     if (!key.empty() && contains_ignoring_case(header_value(view, "Upgrade"), "websocket")) {
+        if (same_origin_only_) {
+            // "http://host:port" must name the host and port the request was sent to.
+            std::string_view origin = header_value(view, "Origin");
+            if (const std::size_t scheme = origin.find("://"); scheme != std::string_view::npos) {
+                origin.remove_prefix(scheme + 3);
+            }
+            if (!origin.empty() && origin != header_value(view, "Host")) {
+                respond(c, "403 Forbidden", "text/plain", "this page was not served from here\n");
+                return;
+            }
+        }
         const std::string reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                                   "Connection: Upgrade\r\nSec-WebSocket-Accept: " +
                                   websocket_accept_key(key) + "\r\n\r\n";
@@ -365,7 +388,8 @@ void WebServer::serve_file(Connection& c, std::string_view path) {
     respond(c, "200 OK", content_type_for(file), body);
 }
 
-// Frames from a browser are always masked. We only act on close and ping.
+// Frames from a browser are always masked. We only act on close and ping,
+// and on short text messages if the owner asked for them with on_text().
 void WebServer::handle_websocket_input(Connection& c) {
     for (;;) {
         const auto* p = reinterpret_cast<const std::uint8_t*>(c.input.data());
@@ -397,6 +421,25 @@ void WebServer::handle_websocket_input(Connection& c) {
             queue_frame(c, 0xA, payload.data(), size);
             write_to(c);
             if (c.fd < 0) return;
+        }
+        if (opcode == 0x1 && on_text_) {
+            // One whole, masked message of a sensible size, or goodbye.
+            const bool whole = (p[0] & 0x80) != 0;
+            if (!whole || !masked || length > kMaxTextBytes) {
+                drop(c);
+                return;
+            }
+            std::array<char, kMaxTextBytes> text{};
+            for (std::size_t i = 0; i < length; ++i) {
+                text[i] = static_cast<char>(p[header + i] ^ p[header - 4 + i % 4]);
+            }
+            const int id = c.id;
+            c.input.erase(0, header + static_cast<std::size_t>(length));
+            on_text_(id, std::string_view(text.data(), static_cast<std::size_t>(length)));
+            if (c.fd < 0) return;   // the callback closed it
+            write_to(c);            // whatever the callback queued for this viewer
+            if (c.fd < 0) return;
+            continue;
         }
         c.input.erase(0, header + static_cast<std::size_t>(length));
     }

@@ -121,6 +121,11 @@ target_link_libraries(viewer_bridge PRIVATE tb_telemetry tb_mapping)
 add_executable(drive_recorder tools/drive_recorder.cpp)
 target_link_libraries(drive_recorder PRIVATE tb_recording)
 
+# Keyboard driving: passes what a web page on the laptop asks for on to
+# kobuki_drive, which decides. Cannot move the robot by itself. See docs/teleop.md
+add_executable(teleop_server tools/teleop_server.cpp)
+target_link_libraries(teleop_server PRIVATE tb_telemetry)
+
 # A pretend robot and camera publishing the same topics, for trying the viewer
 add_executable(telemetry_sim tools/telemetry_sim.cpp)
 target_link_libraries(telemetry_sim PRIVATE tb_telemetry)
@@ -137,6 +142,7 @@ add_executable(unit_tests
   tests/test_drive.cpp
   tests/test_motion.cpp
   tests/test_manual.cpp
+  tests/test_teleop.cpp
   tests/test_clearance.cpp
   tests/test_telemetry.cpp
   tests/test_mapping.cpp
