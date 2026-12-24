@@ -40,6 +40,8 @@ src/
 │   ├── drive_corrector.*    the two above for both wheels
 │   ├── motion_executor.*    "forward 20 cm", "turn 10 degrees": heading hold,
 │   │                        closed-loop turns, knows when a move has ended
+│   ├── manual_drive.*       steering by hand: requests that run out by
+│   │                        themselves, forward only, limited and ramped
 │   ├── clearance_message.hpp  what an obstacle watcher tells the drive program
 │   └── base_controller.*    one control tick: safety, limits, ramps, output
 │
@@ -61,6 +63,9 @@ src/
 ├── recording/             Saving drives for training
 │   └── recording_writer.*   pictures, depth, wheel data and commands -> files
 │
+├── teleop/                Driving from the laptop's keyboard
+│   └── teleop_protocol.hpp  page messages, keys to speeds, late-message filter
+│
 ├── sim/base_model.hpp     a pretend Kobuki with the real one's faults
 │
 └── app/                   Wiring it together into a program
@@ -72,6 +77,9 @@ src/
 tools/viewer_bridge.cpp    serves the live viewer (docs/viewer.md)
 tools/telemetry_sim.cpp    a pretend robot and camera for trying the viewer
 tools/drive_recorder.cpp   records drives for training (docs/recording.md)
+tools/teleop_server.cpp    keyboard driving: passes the page's requests to
+                           kobuki_drive (docs/teleop.md)
+teleop/                    the keyboard driving page (runs in a browser on the laptop)
 python/tb_recording.py     reads a recording in Python (Kaggle, Colab)
 python/check_recording.py  checks a recording with plain Python (runs on the NUC)
 viewer/                    the viewer's web page (runs in a browser on the laptop)
@@ -144,6 +152,18 @@ Then open `http://<robot>:8080` in a browser on the laptop (or
 the map built so far, the driven path, the depth points in 3D and a model of
 the robot. The page only receives data; it cannot drive the robot. See
 [docs/viewer.md](docs/viewer.md).
+
+## Drive it from the keyboard
+
+```bash
+./build/teleop_server --www teleop       # beside kobuki_drive; prints the address to open
+```
+
+Hold `W`, `A` or `D` in the page to steer; let go and the robot stops. It is
+for recording a person's steering as training data. The drive program keeps
+every stop it has, stops by itself 300 ms after the page falls silent, and
+the page needs a key that the server prints. Who can drive, what stops the
+robot and what gets recorded are in [docs/teleop.md](docs/teleop.md).
 
 ## Listen to the robot without driving it
 

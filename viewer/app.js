@@ -561,6 +561,7 @@ function updatePanels() {
   if (!drive) setText('doing', base.seen ? 'no move information' : '–', 'dim');
   else if (drive.locked) setText('doing', 'locked, will not move', 'warn');
   else if (!moving) setText('doing', `idle, ${(drive.motion_budget_s - drive.motion_used_s).toFixed(0)} s of motion left`);
+  else if (drive.kind === 3) setText('doing', 'steered by hand');
   else if (drive.kind === 1) setText('doing', `forward, ${(drive.to_go * 100).toFixed(0)} cm to go` + (drive.phase === 2 ? ' (settling)' : ''));
   else setText('doing', `turning ${drive.to_go >= 0 ? 'left' : 'right'}, ${Math.abs(drive.to_go).toFixed(1)}° to go` + (drive.phase === 2 ? ' (settling)' : ''));
   setAvailable('aim', Boolean(moving));
