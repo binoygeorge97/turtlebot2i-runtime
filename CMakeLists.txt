@@ -102,6 +102,7 @@ add_executable(unit_tests
   tests/test_kobuki.cpp
   tests/test_control.cpp
   tests/test_drive.cpp
-  tests/test_motion.cpp)
+  tests/test_motion.cpp
+  tests/test_clearance.cpp)
 target_link_libraries(unit_tests PRIVATE tb_control)
 add_test(NAME unit_tests COMMAND unit_tests)
