@@ -142,6 +142,37 @@ base's sensors must agree with the flag: wheels-up needs both wheel-drop
 sensors triggered, while on-floor needs no wheel-drop, no cliff and the
 charger unplugged, and stops the moment the robot is lifted or reaches an edge.
 
+## Driving at the speed that was asked for
+
+The real base runs slower than commanded: asked for 100 mm/s it does 55-75,
+asked for 50 it does about 22. Its gyro also has an offset it does not
+remove, so its own heading drifts 0.1-0.3 deg/s while standing still.
+`src/control/` corrects both:
+
+- `odometry.hpp`: wheel speeds from the encoders, and a heading integrated
+  from the raw gyro with the offset measured whenever the robot is at rest.
+- `speed_corrector.hpp`: one per wheel. Adds to the command until the
+  measured speed matches the target. The extra is bounded, the result never
+  exceeds the caller's cap, and a wheel that will not turn (jammed, or its
+  encoder stopped counting) or that runs away is reported instead of pushed.
+- `drive_corrector.hpp`: the two together. `BaseController` uses it on every
+  tick (`BaseLimits::speed_correction`), and so does the wheel test:
+
+```bash
+./build/kobuki_wheel_test --port /dev/ttyUSB0 --wheels-off-floor --closed-loop
+```
+
+With `--closed-loop`, `--speed` is the speed the wheels should really reach.
+The 0.10 m/s cap still applies to what goes on the wire, so on this robot
+targets up to about 0.05 m/s can be met.
+
+So far this is proven only against the simulated base
+(`src/sim/base_model.hpp`), which copies the real robot's shortfall and gyro
+offset. `fake_kobuki` uses the same model; `--ideal` gives the old perfect
+robot, and `--jam-at`, `--freeze-encoders-at`, `--no-gyro` and `--shortfall`
+exercise the failure paths. In simulation a 0.05 m/s, 4 s run covers 0.083 m
+uncorrected and 0.168 m corrected, against a target of 0.175 m.
+
 ## Run on the robot
 
 ```bash
@@ -167,6 +198,7 @@ numbers are the phase 1 deliverable.)
 | Event | Response | Resumes when |
 | --- | --- | --- |
 | Bumper, cliff, wheel drop, motor over-current | Velocity 0 on the same tick, fault latched | Cause gone **and** operator presses `c` |
+| A wheel not turning for 0.6 s while asked to, or running well above what was asked for 0.5 s | Velocity 0, fault latched | Operator presses `c` |
 | 3 control ticks in a row over 5 ms | Velocity 0, fault latched | Loop back on time **and** operator presses `c` |
 | Operator command older than 100 ms | Ramp down to 0 | A fresh command arrives |
 | No packet from the base for 60 ms | Link marked lost, zero commands sent | Packets resume |

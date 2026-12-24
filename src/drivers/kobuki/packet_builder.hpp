@@ -30,6 +30,7 @@ public:
     // ---- Feedback (base -> host), for the simulator and tests ----
     void add_basic_sensor_data(const BasicSensorData& data);
     void add_inertial(const Inertial& data);
+    void add_raw_gyro(const RawGyro& data);
 
     // Writes the length and checksum and returns the finished packet.
     // The returned span points into this builder.

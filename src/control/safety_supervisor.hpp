@@ -10,6 +10,8 @@
 //     clear is refused while any cause is still present.
 //   * Repeated control-loop overruns latch too: if the loop cannot keep time,
 //     it should not be driving.
+//   * So do a stalled wheel and a runaway wheel, reported by the speed
+//     correction (see speed_corrector.hpp).
 //
 // Deliberately simple and pure: it looks only at the data passed in, owns no
 // threads or clocks, and is fully unit tested.
@@ -33,6 +35,10 @@ public:
 
     // Tell the supervisor whether the last tick finished on time.
     void report_tick_timing(bool overran) noexcept;
+
+    // Tell the supervisor what the speed correction sees: a wheel that will
+    // not turn, or one running away. Either latches like a sensor fault.
+    void report_drive(bool wheel_stalled, bool overspeed) noexcept;
 
     // True when no fault is latched.
     bool motion_allowed() const noexcept { return latched_ == kFaultNone; }

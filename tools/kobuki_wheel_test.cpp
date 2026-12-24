@@ -5,7 +5,14 @@
 //
 //   kobuki_wheel_test --port /dev/ttyUSB0 --wheels-off-floor | --on-floor
 //                     [--speed 0.05] [--seconds 2] [--spin] [--reverse]
-//                     [--log FILE]
+//                     [--closed-loop] [--log FILE]
+//
+// --closed-loop uses the encoders to make the wheels really run at --speed
+// (control/drive_corrector.hpp, the same code the runtime uses). The command
+// on the wire may then be higher than --speed, but the cap below still
+// applies to it. A wheel that will not turn, or whose encoder stops
+// counting, ends the run. It listens for 1.5 s first so the gyro's offset
+// can be measured, and reports heading with that offset removed.
 //
 // --log FILE writes one CSV row per feedback packet during the run: what
 // was commanded and what the encoders and PWM said. Rows are kept in a
@@ -27,6 +34,7 @@
 //   * a bumper press  -- so tapping the bumper is the manual stop
 //   * motor over-current reported by the base
 //   * no packet from the base for 100 ms
+//   * with --closed-loop: a stalled wheel, a silent encoder, or a runaway wheel
 //   * the time limit
 // A small guard process is started before the first motion command. If this
 // program dies for any reason, even kill -9 or a crash, the guard notices
@@ -51,6 +59,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "control/drive_corrector.hpp"
 #include "core/clock.hpp"
 #include "drivers/kobuki/frame_parser.hpp"
 #include "drivers/kobuki/packet_builder.hpp"
@@ -65,6 +74,7 @@ constexpr double kMaxSpeed = 0.10;    // m/s at the wheel
 constexpr double kMaxSeconds = 5.0;   // of motion, ramps included
 constexpr double kRampSeconds = 0.5;
 constexpr core::TimeNs kListenNs = 500 * core::kNsPerMs;
+constexpr core::TimeNs kListenClosedLoopNs = 1500 * core::kNsPerMs;  // gyro offset
 constexpr core::TimeNs kLinkTimeoutNs = 100 * core::kNsPerMs;
 constexpr core::TimeNs kSettleNs = 500 * core::kNsPerMs;
 
@@ -129,6 +139,10 @@ struct LogRow {
     std::uint16_t right_encoder;
     std::int8_t left_pwm;
     std::int8_t right_pwm;
+    float target_mm_s;          // wheel speed wanted (--speed along the profile)
+    float left_mm_s;            // measured from the encoders
+    float right_mm_s;
+    float heading_deg;          // own heading since motion started
 };
 // Listen-free part of a run is at most 5 s + 0.5 s settle = 275 packets.
 constexpr std::size_t kMaxLogRows = 512;
@@ -136,7 +150,7 @@ constexpr std::size_t kMaxLogRows = 512;
 [[noreturn]] void usage(const char* argv0) {
     std::fprintf(stderr,
                  "usage: %s --port PATH (--wheels-off-floor | --on-floor) [--speed M_PER_S] "
-                 "[--seconds N] [--spin] [--reverse] [--log FILE]\n"
+                 "[--seconds N] [--spin] [--reverse] [--closed-loop] [--log FILE]\n"
                  "  speed is capped at %.2f m/s, seconds at %.0f\n",
                  argv0, kMaxSpeed, kMaxSeconds);
     std::exit(2);
@@ -151,6 +165,7 @@ int main(int argc, char** argv) {
     bool on_floor = false;
     bool spin = false;
     bool reverse = false;
+    bool closed_loop = false;
     double speed = 0.05;
     double seconds = 2.0;
     for (int i = 1; i < argc; ++i) {
@@ -162,6 +177,7 @@ int main(int argc, char** argv) {
         else if (arg == "--seconds" && i + 1 < argc) seconds = std::atof(argv[++i]);
         else if (arg == "--spin") spin = true;
         else if (arg == "--reverse") reverse = true;
+        else if (arg == "--closed-loop") closed_loop = true;
         else if (arg == "--log" && i + 1 < argc) log_path = argv[++i];
         else usage(argv[0]);
     }
@@ -213,6 +229,10 @@ int main(int argc, char** argv) {
     std::size_t log_count = 0;
     core::TimeNs move_start = 0;
     kobuki::BaseControl last_cmd{};
+    control::DriveCorrector drive;
+    double target_now = 0.0;
+    int max_wire_mm_s = 0;
+    const core::TimeNs listen_ns = closed_loop ? kListenClosedLoopNs : kListenNs;
 
     constexpr std::uint8_t both_wheels = kobuki::wheel_drop::kLeft | kobuki::wheel_drop::kRight;
     enum class Phase { Listen, Move, Settle, Done };
@@ -222,7 +242,8 @@ int main(int argc, char** argv) {
     core::TimeNs last_packet = start;
     const auto total_ns = static_cast<core::TimeNs>(seconds * core::kNsPerSec);
 
-    std::printf("listening for 0.5 s before moving...\n");
+    std::printf("listening for %.1f s before moving...\n",
+                static_cast<double>(listen_ns) / core::kNsPerSec);
     std::fflush(stdout);
 
     while (phase != Phase::Done) {
@@ -241,6 +262,9 @@ int main(int argc, char** argv) {
             last = fb;
             last_packet = now;
             packet = true;
+            // Wheel speeds and heading are tracked in every mode; only
+            // --closed-loop acts on them.
+            drive.observe(fb, last_cmd.speed_mm_s == 0);
         }
 
         // ---- Reasons to stop, checked every pass ----
@@ -259,9 +283,12 @@ int main(int argc, char** argv) {
             abort_reason = "cliff sensor triggered";
         else if (have_first && on_floor && last.basic.charger != kobuki::charger::kDischarging)
             abort_reason = "charger is plugged in";
+        else if (drive.stalled())
+            abort_reason = "a wheel is not turning (stalled, or its encoder stopped counting)";
+        else if (drive.overspeed()) abort_reason = "a wheel is running faster than asked";
         // Belt and braces: never run past the limits whatever the phase logic does.
         else if (now - start >
-                 kListenNs + static_cast<core::TimeNs>(kMaxSeconds * core::kNsPerSec) + kSettleNs)
+                 listen_ns + static_cast<core::TimeNs>(kMaxSeconds * core::kNsPerSec) + kSettleNs)
             abort_reason = "hard time limit";
         if (abort_reason != nullptr) {
             stop_reason = abort_reason;
@@ -278,12 +305,16 @@ int main(int argc, char** argv) {
                                      last.basic.left_encoder,
                                      last.basic.right_encoder,
                                      last.basic.left_pwm,
-                                     last.basic.right_pwm};
+                                     last.basic.right_pwm,
+                                     static_cast<float>(target_now * 1000.0),
+                                     static_cast<float>(drive.wheels().left_m_s() * 1000.0),
+                                     static_cast<float>(drive.wheels().right_m_s() * 1000.0),
+                                     static_cast<float>(drive.gyro().heading_deg())};
         }
 
         switch (phase) {
             case Phase::Listen:
-                if (now - phase_start >= kListenNs) {
+                if (now - phase_start >= listen_ns) {
                     std::printf("base is talking: %.1f V, wheel drop L=%d R=%d, cliff=%d%d%d\n",
                                 last.basic.battery_decivolts / 10.0,
                                 (last.basic.wheel_drop & kobuki::wheel_drop::kLeft) ? 1 : 0,
@@ -291,8 +322,17 @@ int main(int argc, char** argv) {
                                 (last.basic.cliff & kobuki::cliff::kLeft) ? 1 : 0,
                                 (last.basic.cliff & kobuki::cliff::kCenter) ? 1 : 0,
                                 (last.basic.cliff & kobuki::cliff::kRight) ? 1 : 0);
-                    std::printf("moving: %s at %.3f m/s for %.1f s (tap the bumper to stop)\n",
-                                spin ? "spin" : (reverse ? "reverse" : "forward"), speed, seconds);
+                    if (drive.gyro().calibrated()) {
+                        std::printf("gyro offset at rest: %+.3f deg/s (removed from our heading)\n",
+                                    drive.gyro().bias_deg_s());
+                    } else {
+                        std::printf("gyro offset not measured (%s); own heading unavailable\n",
+                                    drive.gyro().gyro_present() ? "robot was not still"
+                                                                : "no raw gyro in the stream");
+                    }
+                    std::printf("moving: %s at %.3f m/s for %.1f s%s (tap the bumper to stop)\n",
+                                spin ? "spin" : (reverse ? "reverse" : "forward"), speed, seconds,
+                                closed_loop ? ", speed corrected from the encoders" : "");
                     std::fflush(stdout);
                     if (!start_stop_guard(port)) {
                         stop_reason = "could not start the stop guard";
@@ -300,6 +340,7 @@ int main(int argc, char** argv) {
                         break;
                     }
                     first = last;  // measure wheel travel from here
+                    drive.gyro().reset_heading();
                     phase = Phase::Move;
                     phase_start = now;
                     move_start = now;
@@ -310,18 +351,30 @@ int main(int argc, char** argv) {
                 if (now - phase_start >= total_ns) {
                     send(port, {});
                     last_cmd = {};
+                    target_now = 0.0;
                     phase = Phase::Settle;
                     phase_start = now;
                 } else if (packet) {
                     const double k = profile(
                         static_cast<double>(now - phase_start) / core::kNsPerSec, seconds);
-                    kobuki::BaseControl cmd = kobuki::to_base_control(v_peak * k, w_peak * k);
+                    double v_send = v_peak * k;
+                    double w_send = w_peak * k;
+                    target_now = speed * k;
+                    if (closed_loop) {
+                        // Each wheel's command is capped at kMaxSpeed here,
+                        // and again on the wire value below.
+                        const control::DriveCommand out = drive.correct(v_send, w_send, kMaxSpeed);
+                        v_send = out.v_m_s;
+                        w_send = out.w_rad_s;
+                    }
+                    kobuki::BaseControl cmd = kobuki::to_base_control(v_send, w_send);
                     // Last line of defence on the value that goes on the wire.
                     const auto cap = static_cast<std::int16_t>(std::lround(kMaxSpeed * 1000.0));
                     cmd.speed_mm_s = std::clamp<std::int16_t>(
                         cmd.speed_mm_s, static_cast<std::int16_t>(-cap), cap);
                     send(port, cmd);
                     last_cmd = cmd;
+                    max_wire_mm_s = std::max(max_wire_mm_s, std::abs(static_cast<int>(cmd.speed_mm_s)));
                     max_pwm = std::max({max_pwm, std::abs(last.basic.left_pwm),
                                         std::abs(last.basic.right_pwm)});
                     if (last.has_current) {
@@ -356,8 +409,15 @@ int main(int argc, char** argv) {
                                                       first.inertial.angle_centideg);
         std::printf("gyro heading change: %+.2f deg (includes gyro drift)\n", turned / 100.0);
     }
-    std::printf("expected about %.3f m per wheel for a full run%s\n", expected_m,
+    if (drive.gyro().calibrated()) {
+        std::printf("own heading change:  %+.2f deg (gyro offset %+.3f deg/s removed)\n",
+                    drive.gyro().heading_deg(), drive.gyro().bias_deg_s());
+    }
+    std::printf("%s %.3f m per wheel for a full run%s\n",
+                closed_loop ? "target" : "expected about", expected_m,
                 spin ? " (opposite signs for a spin)" : "");
+    std::printf("highest speed sent on the wire: %d mm/s (cap %.0f)\n", max_wire_mm_s,
+                kMaxSpeed * 1000.0);
     std::printf("peak PWM %d, peak motor current %d mA, packets ok %llu, checksum errors %llu\n",
                 max_pwm, max_current_10ma * 10,
                 static_cast<unsigned long long>(parser.frames_ok()),
@@ -365,12 +425,16 @@ int main(int argc, char** argv) {
     if (!log_path.empty()) {
         if (std::FILE* f = std::fopen(log_path.c_str(), "w")) {
             std::fprintf(f, "t_s,base_ms,cmd_speed_mm_s,cmd_radius_mm,left_encoder,"
-                            "right_encoder,left_pwm,right_pwm\n");
+                            "right_encoder,left_pwm,right_pwm,target_mm_s,left_mm_s,"
+                            "right_mm_s,heading_deg\n");
             for (std::size_t i = 0; i < log_count; ++i) {
                 const LogRow& r = log_rows[i];
-                std::fprintf(f, "%.4f,%u,%d,%d,%u,%u,%d,%d\n", r.t_s, r.base_ms,
-                             r.cmd_speed_mm_s, r.cmd_radius_mm, r.left_encoder,
-                             r.right_encoder, r.left_pwm, r.right_pwm);
+                std::fprintf(f, "%.4f,%u,%d,%d,%u,%u,%d,%d,%.1f,%.1f,%.1f,%.2f\n", r.t_s,
+                             r.base_ms, r.cmd_speed_mm_s, r.cmd_radius_mm, r.left_encoder,
+                             r.right_encoder, r.left_pwm, r.right_pwm,
+                             static_cast<double>(r.target_mm_s), static_cast<double>(r.left_mm_s),
+                             static_cast<double>(r.right_mm_s),
+                             static_cast<double>(r.heading_deg));
             }
             std::fclose(f);
             std::printf("wrote %zu rows to %s\n", log_count, log_path.c_str());

@@ -13,8 +13,19 @@ void SafetySupervisor::update(const kobuki::BasicSensorData& s) noexcept {
     if (s.wheel_drop != 0) now |= kFaultWheelDrop;
     if (s.over_current != 0) now |= kFaultOverCurrent;
 
-    // The overrun fault has no sensor; keep it active while it is latched.
-    active_ = static_cast<std::uint16_t>(now | (active_ & kFaultControlOverrun));
+    // Faults that do not come from this sensor block keep their own state.
+    constexpr std::uint16_t kNotFromSensors =
+        kFaultControlOverrun | kFaultWheelStall | kFaultOverspeed;
+    active_ = static_cast<std::uint16_t>(now | (active_ & kNotFromSensors));
+    latched_ |= now;
+}
+
+void SafetySupervisor::report_drive(bool wheel_stalled, bool overspeed) noexcept {
+    std::uint16_t now = kFaultNone;
+    if (wheel_stalled) now |= kFaultWheelStall;
+    if (overspeed) now |= kFaultOverspeed;
+    active_ = static_cast<std::uint16_t>(
+        (active_ & ~(kFaultWheelStall | kFaultOverspeed)) | now);
     latched_ |= now;
 }
 
@@ -48,12 +59,14 @@ const char* describe_faults(std::uint16_t faults, char* buffer, std::size_t size
         std::snprintf(buffer, size, "none");
         return buffer;
     }
-    std::snprintf(buffer, size, "%s%s%s%s%s",
+    std::snprintf(buffer, size, "%s%s%s%s%s%s%s",
                   (faults & kFaultBumper) ? "BUMPER " : "",
                   (faults & kFaultCliff) ? "CLIFF " : "",
                   (faults & kFaultWheelDrop) ? "WHEEL_DROP " : "",
                   (faults & kFaultOverCurrent) ? "OVER_CURRENT " : "",
-                  (faults & kFaultControlOverrun) ? "OVERRUN " : "");
+                  (faults & kFaultControlOverrun) ? "OVERRUN " : "",
+                  (faults & kFaultWheelStall) ? "WHEEL_STALL " : "",
+                  (faults & kFaultOverspeed) ? "OVERSPEED " : "");
     return buffer;
 }
 

@@ -24,6 +24,8 @@ BaseState BaseController::tick(const kobuki::Feedback& feedback,
     if (feedback.has_basic) {
         last_sensors_ = feedback.basic;
         safety_.update(feedback.basic);
+        // v_ and w_ still hold what the previous tick asked for.
+        drive_.observe(feedback, v_ == 0.0 && w_ == 0.0);
     }
     if (feedback.has_inertial) {
         last_inertial_ = feedback.inertial;
@@ -57,7 +59,22 @@ BaseState BaseController::tick(const kobuki::Feedback& feedback,
         w_ = step_towards(w_, target_w, limits_.max_alpha_rad_s2 * dt_s);
     }
 
-    // ---- 5. Build the output state ------------------------------------
+    // ---- 5. Speed correction ------------------------------------------
+    DriveCommand wire{.v_m_s = v_, .w_rad_s = w_};
+    if (!safety_.motion_allowed()) {
+        drive_.reset();  // start clean after the operator clears the fault
+        safety_.report_drive(false, false);
+    } else if (limits_.speed_correction) {
+        wire = drive_.correct(v_, w_, limits_.max_wheel_command_m_s);
+        safety_.report_drive(drive_.stalled(), drive_.overspeed());
+        if (!safety_.motion_allowed()) {
+            v_ = 0.0;
+            w_ = 0.0;
+            wire = {};
+        }
+    }
+
+    // ---- 6. Build the output state ------------------------------------
     BaseState state;
     state.stamp_ns = now_ns;
     state.tick = ++tick_count_;
@@ -68,7 +85,16 @@ BaseState BaseController::tick(const kobuki::Feedback& feedback,
     state.command_stale = stale && !never_commanded;
     state.v_out_m_s = v_;
     state.w_out_rad_s = w_;
-    state.wire_command = kobuki::to_base_control(v_, w_);
+    state.v_wire_m_s = wire.v_m_s;
+    state.w_wire_rad_s = wire.w_rad_s;
+    state.wire_command = kobuki::to_base_control(wire.v_m_s, wire.w_rad_s);
+    state.speed_feedback_ok = wire.closed_loop;
+    state.v_measured_m_s = drive_.wheels().v_m_s();
+    state.w_measured_rad_s = drive_.wheels().w_rad_s();
+    state.distance_m = drive_.wheels().distance_m();
+    state.gyro_calibrated = drive_.gyro().calibrated();
+    state.gyro_bias_deg_s = drive_.gyro().bias_deg_s();
+    state.heading_deg = drive_.gyro().heading_deg();
     return state;
 }
 
