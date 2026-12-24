@@ -33,6 +33,7 @@
   <label><input type="checkbox" data-layer="cloud" checked> Depth points</label>
   <label><input type="checkbox" data-layer="cone" checked> Camera view</label>
   <label><input type="checkbox" data-layer="strip" checked> Obstacle strip</label>
+  <label><input type="checkbox" data-layer="aim" checked> Target heading</label>
   <label><input type="checkbox" data-layer="grid" checked> 1 m grid</label>
   <div class="legend">
     <div><i style="background:#ffb020"></i> in the robot's way</div>
@@ -68,6 +69,7 @@
       <dt>Position</dt><dd id="position">–</dd>
       <dt>Heading</dt><dd id="heading">–</dd>
       <dt>Driven</dt><dd id="distance">–</dd>
+      <dt>Doing</dt><dd id="doing">–</dd>
     </dl>
   </section>
 
@@ -75,6 +77,7 @@
     <h2>Safety</h2>
     <dl>
       <dt>Ahead</dt><dd id="watcher">–</dd>
+      <dt>Sides</dt><dd id="sides">–</dd>
       <dt>Bumper</dt><dd class="dots" id="bumper"><i></i><i></i><i></i></dd>
       <dt>Cliff</dt><dd class="dots" id="cliff"><i></i><i></i><i></i></dd>
       <dt>Wheel drop</dt><dd class="dots" id="drop"><i></i><i></i></dd>

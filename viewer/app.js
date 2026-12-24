@@ -75,7 +75,7 @@ const layers = {};   // name -> THREE.Object3D, toggled by the checkboxes
 // ---- 1 m grid, with a marker where the robot started -------------------------
 {
   const group = new THREE.Group();
-  const grid = new THREE.GridHelper(26, 26, 0x46505f, 0x232a34);
+  const grid = new THREE.GridHelper(26, 26, 0x5a6677, 0x2e3744);
   grid.rotation.x = Math.PI / 2;        // GridHelper lies in x-z; ours is x-y
   grid.position.z = -0.002;
   group.add(grid);
@@ -225,6 +225,22 @@ strip.visible = false;
 layers.strip = strip;
 robot.root.add(strip);
 
+// ---- Target heading: where the drive program is steering to, during a move ---------------------
+// Drawn in the world, not on the robot, because it is a direction on the floor.
+const aim = new THREE.Group();
+{
+  const shaft = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.012, 0.004), new THREE.MeshBasicMaterial({ color: 0xd29922 }));
+  shaft.position.set(0.18 + 0.18, 0, 0);
+  const head = new THREE.Mesh(new THREE.ConeGeometry(0.03, 0.08, 3), new THREE.MeshBasicMaterial({ color: 0xd29922 }));
+  head.rotation.z = -Math.PI / 2;
+  head.scale.z = 0.1;
+  head.position.set(0.18 + 0.36 + 0.04, 0, 0);
+  aim.add(shaft, head);
+  aim.position.z = 0.014;
+}
+layers.aim = aim;
+scene.add(aim);
+
 // ---- Checkboxes -------------------------------------------------------------------------------
 for (const box of document.querySelectorAll('[data-layer]')) {
   const name = box.dataset.layer;
@@ -246,6 +262,7 @@ function setAvailable(name, available) {
 }
 setAvailable('strip', false);
 setAvailable('cone', false);
+setAvailable('aim', false);
 
 // ============================================================================
 // 3. Messages
@@ -496,9 +513,11 @@ function updatePanels() {
   if (!connected || !fresh) {   // the numbers below are old: say so rather than show them as current
     setText('age', connected ? 'waiting for data from the bridge' : 'no connection to the robot', 'warn');
     setAvailable('strip', false);
+    setAvailable('aim', false);
     return;
   }
   const { base, camera: cam, bridge } = state;
+  const drive = state.drive && state.drive.valid ? state.drive : null;
 
   if (base.seen) {
     const percent = Math.min(100, Math.max(0, ((base.battery_v - 13.2) / (16.7 - 13.2)) * 100));
@@ -515,14 +534,40 @@ function updatePanels() {
     setDots('bumper', base.bumper, [4, 2, 1]);      // left, centre, right
     setDots('cliff', base.cliff, [4, 2, 1]);
     setDots('drop', base.wheel_drop, [2, 1]);       // left, right
-    setText('faults', base.fault_text || 'none', base.faults_latched ? 'bad' : 'good');
+    // A stop can be latched without any of the sensor bits being set (a
+    // timeout, say), so the drive program's own flag decides.
+    const stopped = base.faults_latched !== 0 || (drive && drive.faulted);
+    const faultText = base.faults_latched ? base.fault_text : 'stopped by a safety check';
+    setText('faults', stopped ? `${faultText}, needs a clear` : 'none', stopped ? 'bad' : 'good');
     setText('age', base.alive ? `live, ${base.age_ms.toFixed(0)} ms old` : `stopped ${(base.age_ms / 1000).toFixed(0)} s ago`, base.alive ? '' : 'warn');
   } else {
     setText('age', 'drive program has not run', 'warn');
   }
 
+  // What the drive program is doing right now.
+  const moving = drive && drive.phase !== 0;
+  if (!drive) setText('doing', base.seen ? 'no move information' : '–', 'dim');
+  else if (drive.locked) setText('doing', 'locked, will not move', 'warn');
+  else if (!moving) setText('doing', `idle, ${(drive.motion_budget_s - drive.motion_used_s).toFixed(0)} s of motion left`);
+  else if (drive.kind === 1) setText('doing', `forward, ${(drive.to_go * 100).toFixed(0)} cm to go` + (drive.phase === 2 ? ' (settling)' : ''));
+  else setText('doing', `turning ${drive.to_go >= 0 ? 'left' : 'right'}, ${Math.abs(drive.to_go).toFixed(1)}° to go` + (drive.phase === 2 ? ' (settling)' : ''));
+  setAvailable('aim', Boolean(moving));
+  if (moving) {
+    aim.position.x = pose.x; aim.position.y = pose.y;
+    aim.rotation.z = drive.heading_setpoint;
+  }
+
+  // Room on each side: the camera watcher's own numbers if it publishes
+  // them, otherwise what the drive program last heard from it.
   const watcher = cam.watcher;
-  if (!cam.depth_alive) setText('watcher', 'no depth camera data', 'warn');
+  const sideSource = cam.depth_alive && watcher.valid ? watcher : (drive && drive.watcher_fresh && drive.watcher_has_sides ? drive : null);
+  const side = (mm) => (mm ? `${(mm / 1000).toFixed(2)} m` : 'open');
+  if (sideSource) setText('sides', `left ${side(sideSource.left_mm)}, right ${side(sideSource.right_mm)}`);
+  else setText('sides', 'not measured', 'dim');
+
+  if (!cam.depth_alive && drive && drive.watcher_used && drive.watcher_fresh) {
+    setText('watcher', drive.watcher_clear ? 'clear (heard by the drive program)' : 'BLOCKED (heard by the drive program)', drive.watcher_clear ? 'good' : 'bad');
+  } else if (!cam.depth_alive) setText('watcher', drive && !drive.watcher_used ? 'no watcher in use' : 'no depth camera data', 'warn');
   else if (!watcher.valid) setText('watcher', 'watcher not reporting', 'dim');
   else if (watcher.clear) setText('watcher', watcher.nearest_mm ? `clear, nearest ${(watcher.nearest_mm / 1000).toFixed(2)} m` : 'clear', 'good');
   else setText('watcher', `BLOCKED: ${WATCHER_REASONS[watcher.reason] || 'reason ' + watcher.reason}` + (watcher.nearest_mm ? ` at ${(watcher.nearest_mm / 1000).toFixed(2)} m` : ''), 'bad');

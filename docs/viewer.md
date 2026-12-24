@@ -32,7 +32,9 @@ the view. The checkboxes on the left switch each layer on and off.
 
 ## Use it with the robot
 
-On the NUC, with the drive program and the Astra watcher running:
+On the NUC, start the bridge next to the drive program (`kobuki_drive`) and
+the Astra watcher (`astra_guard`). The order does not matter, and the bridge
+can be started and stopped at any time:
 
 ```bash
 ./build/viewer_bridge --www viewer --cpu 0
@@ -42,6 +44,11 @@ On the laptop, open `http://<the NUC's address>:8080` (find the address with
 `hostname -I` on the NUC). Both must be on the same network. Nothing needs
 to be installed on the laptop; any current browser on Windows, macOS or
 Linux works.
+
+The watcher is built outside CMake, so rebuild it once with
+`extras/astra_drive/guard_build.sh` to get the version that shares its
+frames. Run the drive program and the watcher as the same user each time:
+the shared memory belongs to whoever created it first.
 
 Options:
 
@@ -73,10 +80,13 @@ Options:
   - *Camera view*: the blue pyramid is what the lens can see.
   - *Obstacle strip*: the lane the obstacle watcher guards, green when clear
     and red when blocked, with a bar at the nearest thing in it.
+  - *Target heading*: during a move, an orange arrow along the direction the
+    drive program is steering to.
 - **Camera.** The colour picture, or the depth image in false colour.
-- **Robot, Safety, Link.** Battery, speed, position, bumper / cliff / wheel
-  drop sensors, latched faults, what the obstacle watcher says, and how old
-  the data is. The model turns translucent when the data stops arriving.
+- **Robot, Safety, Link.** Battery, speed, position, what the drive program
+  is doing (idle, forward with the distance left, turning with the angle
+  left, locked), bumper / cliff / wheel drop sensors, latched stops, what the
+  obstacle watcher says ahead and to each side, and how old the data is. The model turns translucent when the data stops arriving.
 
 ## How the data gets there
 
@@ -132,27 +142,35 @@ with no viewer, about 7% with one viewer. The Celeron J3455 is slower, so
 expect a few times that; run it once on the robot and read the line. With no
 viewer connected it does no picture compression at all.
 
-## Connecting the real programs
+## How the real programs are connected
 
-The simulator publishes through the same two classes the real programs use.
-The hooks are one line each:
+`kobuki_drive` and `astra_guard` publish through two small classes, one call
+per value. The simulator uses the same two classes.
 
 ```cpp
-// Drive program, once per control tick (src/telemetry/base_publisher.hpp)
+// tools/kobuki_drive.cpp, once per packet from the base
 tb::telemetry::BasePublisher telemetry;   // telemetry.open() once at start-up
-telemetry.publish(base_state);
+telemetry.publish(state, status);         // BaseState and DriveStatus
 
-// Astra watcher (src/telemetry/camera_publisher.hpp; C++17, POSIX only)
-tb::telemetry::CameraPublisher camera;    // camera.open() once at start-up
-camera.set_floor(floor.a, floor.b, floor.c);              // after the floor fit
-camera.set_watcher(reason == 0, reason, nearest_mm);      // each decision
-camera.publish_depth(depth.data(), 640, 480, kFocalPx);   // each depth frame
-camera.publish_colour(colour.data(), 640, 480);           // each colour frame
+// extras/astra_drive/astra_guard.cpp (the header is C++17, POSIX only)
+tb::telemetry::CameraPublisher telemetry; // telemetry.open() once at start-up
+telemetry.set_floor(floor.a, floor.b, floor.c);                    // after the floor fit
+telemetry.set_watcher(clear, reason, nearest_mm, left_mm, right_mm);  // each verdict
+telemetry.publish_depth(depth.data(), 640, 480, kFocalPx);         // each depth frame
+telemetry.publish_colour(colour.data(), 640, 480);                 // each colour frame
 ```
 
-Only one program may publish a topic at a time; a second one is refused at
-`open()` (so the simulator cannot be started by mistake next to the real
-robot's programs).
+Publishing can never stop either program. If the shared memory cannot be set
+up, `open()` returns false, the program prints one note and every later call
+does nothing. Only one program may publish a topic at a time; a second one
+is refused at `open()`, so the simulator cannot take over the real robot's
+topics by mistake.
+
+Checked so far: `kobuki_drive` against the simulated base (`fake_kobuki`),
+five moves, with the viewer's position ending within 1 mm and 0.2 degrees of
+the simulator's own truth. `astra_guard` with these calls has been compiled
+against a stand-in for the camera SDK's header but not yet run with the
+camera, which needs the robot.
 
 ## The robot model
 

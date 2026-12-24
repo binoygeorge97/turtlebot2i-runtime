@@ -492,7 +492,10 @@ int main(int argc, char** argv) {
             control::describe_faults(base.faults_latched, faults, sizeof(faults));
             const bool depth_alive = depth_seen && now - depth->stamp_ns < core::kNsPerSec;
             const bool colour_alive = colour_seen && now - colour->stamp_ns < 2 * core::kNsPerSec;
-            char text[1536];
+            // Where the drive program wants to point, moved into the map's frame
+            // the same way the pose is.
+            const double setpoint = base.heading_setpoint_rad + (pose.heading_rad - base.heading_rad);
+            char text[2048];
             const int n = std::snprintf(
                 text, sizeof(text),
                 "{\"type\":\"state\",\"t\":%.3f,"
@@ -501,6 +504,11 @@ int main(int argc, char** argv) {
                 "\"battery_v\":%.1f,\"charger\":\"%s\",\"bumper\":%d,\"cliff\":%d,\"wheel_drop\":%d,"
                 "\"faults_active\":%d,\"faults_latched\":%d,\"fault_text\":\"%s\",\"link_ok\":%s,"
                 "\"gyro_calibrated\":%s,\"gyro_bias_deg_s\":%.3f,\"command_stale\":%s,\"tick\":%llu},"
+                "\"drive\":{\"valid\":%s,\"move_id\":%u,\"kind\":%d,\"phase\":%d,\"heading_from_gyro\":%s,"
+                "\"heading_setpoint\":%.5f,\"heading_error_deg\":%.2f,\"to_go\":%.4f,\"locked\":%s,"
+                "\"faulted\":%s,\"motion_used_s\":%.1f,\"motion_budget_s\":%.1f,\"watcher_used\":%s,"
+                "\"watcher_fresh\":%s,\"watcher_clear\":%s,\"watcher_has_sides\":%s,"
+                "\"nearest_mm\":%d,\"left_mm\":%d,\"right_mm\":%d},"
                 "\"camera\":{\"depth_alive\":%s,\"colour_alive\":%s,\"floor_known\":%s,\"height_m\":%.3f,"
                 "\"tilt_up_deg\":%.2f,\"watcher\":{\"valid\":%s,\"clear\":%s,\"reason\":%d,"
                 "\"nearest_mm\":%d,\"left_mm\":%d,\"right_mm\":%d}},"
@@ -516,6 +524,12 @@ int main(int argc, char** argv) {
                 faults, base.link_ok ? "true" : "false", base.gyro_calibrated ? "true" : "false",
                 base.gyro_bias_deg_s, base.command_stale ? "true" : "false",
                 static_cast<unsigned long long>(base.tick),
+                base.has_drive ? "true" : "false", base.move_id, base.move_kind, base.move_phase,
+                base.heading_from_gyro ? "true" : "false", setpoint, base.heading_error_deg, base.to_go,
+                base.locked ? "true" : "false", base.faulted ? "true" : "false", base.motion_used_s,
+                base.motion_budget_s, base.watcher_used ? "true" : "false",
+                base.watcher_fresh ? "true" : "false", base.watcher_clear ? "true" : "false",
+                base.watcher_has_sides ? "true" : "false", base.nearest_mm, base.left_mm, base.right_mm,
                 depth_alive ? "true" : "false", colour_alive ? "true" : "false",
                 floor_known ? "true" : "false", floor_known ? camera.height_m() : 0.0,
                 floor_known ? camera.tilt_up_rad() * 180.0 / 3.14159265358979323846 : 0.0,

@@ -300,6 +300,42 @@ TEST(base_sample_carries_the_state) {
     CHECK(sample.gyro_calibrated == 1);
 }
 
+TEST(base_sample_carries_the_drive_status) {
+    control::BaseState state;
+    PoseIntegrator pose;
+    PoseIntegrator::Input in;
+    in.gyro_calibrated = true;
+    pose.update(in);
+    in.stamp_ns = 20'000'000;
+    in.gyro_heading_deg = 20.0;
+    pose.update(in);   // the pose now faces 20 degrees left
+
+    BaseSample plain = to_sample(state, pose);
+    CHECK(plain.has_drive == 0);
+
+    control::DriveStatus status;
+    status.move_id = 7;
+    status.kind = control::MoveKind::Turn;
+    status.phase = control::MovePhase::Running;
+    status.heading_source = control::HeadingSource::Gyro;
+    status.heading_error_deg = 10.0;
+    status.to_go = 10.0;
+    status.locked = true;
+    status.faulted = true;
+    status.watcher_has_sides = true;
+    status.left_mm = 450;
+    BaseSample sample = to_sample(state, pose);
+    add_drive_status(sample, status);
+    CHECK(sample.has_drive == 1);
+    CHECK_EQ(sample.move_id, 7u);
+    CHECK_EQ(sample.move_kind, 2);
+    CHECK_EQ(sample.move_phase, 1);
+    CHECK(sample.heading_from_gyro == 1 && sample.locked == 1 && sample.faulted == 1);
+    CHECK_EQ(sample.left_mm, 450);
+    CHECK_NEAR(sample.heading_setpoint_rad, 30.0 * kPi / 180.0, 1e-9);   // heading + error
+    CHECK_NEAR(sample.to_go, 10.0, 1e-12);
+}
+
 // ---- JPEG -------------------------------------------------------------------------
 
 TEST(jpeg_has_the_right_shape) {

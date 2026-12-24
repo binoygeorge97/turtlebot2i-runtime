@@ -16,6 +16,9 @@
 //      drive program's decision (kobuki_drive --side-min), not ours.
 //   3. On SIGUSR1: saves the latest colour and depth frames to the output
 //      directory, for a person (or Claude) to look at.
+//   4. Every frame: copies the depth and colour frames, the floor it found
+//      and its verdict into shared memory (telemetry/camera_publisher.hpp),
+//      where the live viewer's bridge reads them. Nothing waits on a reader.
 //
 // "Not clear" is sent when any of these holds:
 //   reason 1  something in the strip nearer than the stop distance
@@ -60,6 +63,7 @@
 
 #include "control/clearance_message.hpp"
 #include "perception/depth_clearance.hpp"
+#include "telemetry/camera_publisher.hpp"
 
 using namespace openni;
 using tb::control::ClearanceMessage;
@@ -146,6 +150,12 @@ int main(int argc, char** argv) {
         (void)::sendto(sock, &m, sizeof(m), 0, reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
     };
 
+    // Shares every frame with other processes through shared memory (the
+    // live viewer's bridge reads it). If that cannot be set up, or another
+    // program already publishes there, watching carries on without it.
+    tb::telemetry::CameraPublisher telemetry;
+    if (!telemetry.open()) std::printf("note: not sharing frames (shared memory /tb_depth, /tb_colour is not available)\n");
+
     if (OpenNI::initialize() != STATUS_OK) {
         std::printf("initialize failed: %s\n", OpenNI::getExtendedError());
         return 1;
@@ -227,6 +237,7 @@ int main(int argc, char** argv) {
                 const auto* d = static_cast<const std::uint8_t*>(frame.getData());
                 colour.assign(d, d + frame.getDataSize());
                 // TELEMETRY HOOK (colour): `colour` holds the new 640x480 RGB frame.
+                if (frame.getDataSize() == kW * kH * 3) telemetry.publish_colour(colour.data(), kW, kH);
             }
             continue;
         }
@@ -238,6 +249,8 @@ int main(int argc, char** argv) {
         }
         std::memcpy(depth.data(), frame.getData(), depth.size() * 2);
         // TELEMETRY HOOK (depth): `depth` holds the new 640x480 frame, in mm.
+        // It carries the floor and the previous frame's verdict along with it.
+        telemetry.publish_depth(depth.data(), kW, kH, kFocalPx);
         depth_seen = true;
         last_depth_time = now;
         ++frames;
@@ -268,6 +281,7 @@ int main(int argc, char** argv) {
         // ---- Start-up: find the floor ----
         if (!calibrated) {
             send_status(false, 5, 0);  // 5 = still calibrating
+            telemetry.set_watcher(false, 5, 0);
             if (frames <= kWarmupFrames) continue;
             Plane p;
             int used = 0;
@@ -333,6 +347,7 @@ int main(int argc, char** argv) {
                         2 * half_width, kFloorBandM, max_height, stop_distance, side_width,
                         side_range);
             // TELEMETRY HOOK (floor): `floor` (a, b, c) is final from here on.
+            telemetry.set_floor(floor.a, floor.b, floor.c);
             calibrated = true;
             continue;
         }
@@ -377,6 +392,7 @@ int main(int argc, char** argv) {
         else if (blank_share > 0.5) reason = 2;
         else if (camera_moved) reason = 7;
         send_status(reason == 0, reason, nearest_mm, seen.left_mm, seen.right_mm);
+        telemetry.set_watcher(reason == 0, reason, nearest_mm, seen.left_mm, seen.right_mm);
 
         ++total_frames;
         if (reason == 0) ++clear_frames;

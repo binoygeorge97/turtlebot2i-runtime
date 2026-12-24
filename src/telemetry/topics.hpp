@@ -23,7 +23,7 @@ namespace tb::telemetry {
 // ---- /tb_base ------------------------------------------------------------------
 
 struct BaseSample {
-    static constexpr std::uint32_t kVersion = 1;
+    static constexpr std::uint32_t kVersion = 2;
 
     std::int64_t stamp_ns = 0;   // CLOCK_MONOTONIC when the control tick ran
     std::uint64_t tick = 0;      // control ticks since the drive program started
@@ -56,7 +56,30 @@ struct BaseSample {
     std::uint8_t battery_decivolts = 0;
     std::uint8_t buttons = 0;
     std::uint8_t over_current = 0;
+
+    // What the drive program is doing (control::DriveStatus). Only meaningful
+    // when has_drive is set; a program that just publishes BaseState leaves
+    // all of this zero.
+    std::uint8_t has_drive = 0;
+    std::uint8_t move_kind = 0;        // 0 none, 1 forward, 2 turn
+    std::uint8_t move_phase = 0;       // 0 idle, 1 running, 2 settling
+    std::uint8_t heading_from_gyro = 0;
+    std::uint8_t locked = 0;           // stop file present, or not released
+    std::uint8_t faulted = 0;          // stopped by a safety check, waiting for a clear
+    std::uint8_t watcher_used = 0;     // forward moves depend on the obstacle watcher
+    std::uint8_t watcher_fresh = 0;    // heard from it within 300 ms
+    std::uint8_t watcher_clear = 0;
+    std::uint8_t watcher_has_sides = 0;
     std::uint8_t reserved = 0;
+    std::uint16_t nearest_mm = 0;      // as the drive program last heard them; 0 = nothing seen
+    std::uint16_t left_mm = 0;
+    std::uint16_t right_mm = 0;
+    std::uint32_t move_id = 0;         // counts accepted moves
+    double heading_setpoint_rad = 0.0; // where the robot should point, same frame as heading_rad
+    double heading_error_deg = 0.0;    // setpoint minus heading
+    double to_go = 0.0;                // metres (forward) or degrees (turn) left
+    double motion_used_s = 0.0;        // of motion_budget_s
+    double motion_budget_s = 0.0;
 };
 
 // ---- /tb_depth and /tb_colour ----------------------------------------------------

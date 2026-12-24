@@ -6,7 +6,8 @@
 //   tb::telemetry::BasePublisher telemetry;
 //   telemetry.open();                 // once, before the control loop starts
 //   ...
-//   telemetry.publish(base_state);    // every tick
+//   telemetry.publish(base_state);              // every tick
+//   telemetry.publish(base_state, drive_status);   // or this, with what it is doing
 //
 // publish() is safe on the real-time thread: it works out the robot's
 // position (PoseIntegrator) and copies about 100 bytes into shared memory.
@@ -14,6 +15,7 @@
 
 #pragma once
 
+#include "control/drive_status.hpp"
 #include "control/messages.hpp"
 #include "telemetry/pose_integrator.hpp"
 #include "telemetry/shm_topic.hpp"
@@ -51,6 +53,33 @@ inline BaseSample to_sample(const control::BaseState& state, const PoseIntegrato
     return s;
 }
 
+// Adds what the drive program is doing.
+inline void add_drive_status(BaseSample& s, const control::DriveStatus& status) noexcept {
+    constexpr double kRadPerDeg = 3.14159265358979323846 / 180.0;
+    s.has_drive = 1;
+    s.move_kind = static_cast<std::uint8_t>(status.kind);
+    s.move_phase = static_cast<std::uint8_t>(status.phase);
+    s.heading_from_gyro = status.heading_source == control::HeadingSource::Gyro ? 1 : 0;
+    s.locked = status.locked ? 1 : 0;
+    s.faulted = status.faulted ? 1 : 0;
+    s.watcher_used = status.watcher_used ? 1 : 0;
+    s.watcher_fresh = status.watcher_fresh ? 1 : 0;
+    s.watcher_clear = status.watcher_clear ? 1 : 0;
+    s.watcher_has_sides = status.watcher_has_sides ? 1 : 0;
+    s.nearest_mm = status.nearest_mm;
+    s.left_mm = status.left_mm;
+    s.right_mm = status.right_mm;
+    s.move_id = status.move_id;
+    // "Where it should point" is "where it points" plus the error. Written
+    // this way it lands in the pose's own frame whichever sensor the drive
+    // program is steering by.
+    s.heading_setpoint_rad = s.heading_rad + status.heading_error_deg * kRadPerDeg;
+    s.heading_error_deg = status.heading_error_deg;
+    s.to_go = status.to_go;
+    s.motion_used_s = status.motion_used_s;
+    s.motion_budget_s = status.motion_budget_s;
+}
+
 class BasePublisher {
 public:
     bool open(const char* prefix = "tb") noexcept {
@@ -58,6 +87,21 @@ public:
     }
 
     void publish(const control::BaseState& state) noexcept {
+        advance(state);
+        writer_.store(to_sample(state, pose_));
+    }
+
+    void publish(const control::BaseState& state, const control::DriveStatus& status) noexcept {
+        advance(state);
+        BaseSample sample = to_sample(state, pose_);
+        add_drive_status(sample, status);
+        writer_.store(sample);
+    }
+
+    const PoseIntegrator& pose() const noexcept { return pose_; }
+
+private:
+    void advance(const control::BaseState& state) noexcept {
         PoseIntegrator::Input in;
         in.stamp_ns = state.stamp_ns;
         in.distance_m = state.distance_m;
@@ -65,12 +109,8 @@ public:
         in.gyro_heading_deg = state.heading_deg;
         in.w_encoders_rad_s = state.w_measured_rad_s;
         pose_.update(in);
-        writer_.store(to_sample(state, pose_));
     }
 
-    const PoseIntegrator& pose() const noexcept { return pose_; }
-
-private:
     ShmWriter<BaseSample> writer_;
     PoseIntegrator pose_;
 };

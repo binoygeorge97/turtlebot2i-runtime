@@ -35,6 +35,7 @@
 #include <string>
 #include <vector>
 
+#include "control/drive_status.hpp"
 #include "control/messages.hpp"
 #include "core/clock.hpp"
 #include "telemetry/base_publisher.hpp"
@@ -301,7 +302,23 @@ int main(int argc, char** argv) {
         state.gyro_calibrated = true;
         state.gyro_bias_deg_s = -0.27;
         state.heading_deg = turned * 180.0 / kPi;
-        base.publish(state);
+
+        control::DriveStatus status;
+        const bool turning = std::abs(error) > 0.5;
+        status.move_id = static_cast<std::uint32_t>(target + 1);
+        status.kind = turning ? control::MoveKind::Turn : control::MoveKind::Forward;
+        status.phase = control::MovePhase::Running;
+        status.heading_source = control::HeadingSource::Gyro;
+        status.heading_error_deg = error * 180.0 / kPi;
+        status.heading_setpoint_deg = state.heading_deg + status.heading_error_deg;
+        status.to_go = turning ? status.heading_error_deg : std::hypot(to_x, to_y);
+        status.motion_used_s = static_cast<double>(tick) * kDt;
+        status.motion_budget_s = 600.0;
+        status.watcher_used = true;
+        status.watcher_fresh = true;
+        status.watcher_clear = picture.nearest_ahead_mm == 0 || picture.nearest_ahead_mm > 800;
+        status.nearest_mm = static_cast<std::uint16_t>(std::min(picture.nearest_ahead_mm, 65535));
+        base.publish(state, status);
 
         // ---- What the Astra watcher would publish ----
         if (now >= next_frame) {
