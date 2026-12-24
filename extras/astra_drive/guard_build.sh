@@ -7,5 +7,5 @@ RT=~/turtlebot2i-runtime-wip
 W=~/orbbec-openni/guard
 mkdir -p $W && cp ~/tools/astra_guard.cpp $W/ && cd $W || exit 1
 g++ -std=c++17 -O2 -Wall -Wextra -Wno-deprecated-declarations -I$R/sdk/Include -I$RT/src astra_guard.cpp -o astra_guard \
-    -L$R/sdk/libs -lOpenNI2 -Wl,-rpath,$R/sdk/libs 2>&1 | grep -E "error|warning" | grep -v "OpenNI\|Include/" | head -20
+    -L$R/sdk/libs -lOpenNI2 -lrt -Wl,-rpath,$R/sdk/libs 2>-L$R/sdk/libs -lOpenNI2 -Wl,-rpath,$R/sdk/libs 2>&11 | grep -E "error|warning" | grep -v "OpenNI\|Include/" | head -20
 [ -x astra_guard ] && echo built
