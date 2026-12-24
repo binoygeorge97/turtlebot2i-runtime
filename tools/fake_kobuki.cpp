@@ -7,20 +7,32 @@
 //                -> prints "fake Kobuki on /dev/pts/7"
 //   terminal 2:  ./turtlebot_runtime --port /dev/pts/7 --no-realtime
 //
-// Every 20 ms it sends a feedback packet (basic sensor data + inertial), just
-// like the real base. It reads Base Control commands back, turns them into
-// wheel motion, and advances the encoders and heading accordingly.
+// Every 20 ms it sends a feedback packet (basic sensor data, inertial, raw
+// gyro), just like the real base. It reads Base Control commands back and
+// moves a simulated robot (src/sim/base_model.hpp) that, like the real one,
+// runs slower than commanded and has a gyro with an offset.
 //
 // Options:
-//   --bump-at SEC   press the centre bumper for one second at time SEC
-//   --cliff-at SEC  report a cliff for one second at time SEC
-//   --quiet         do not print received commands
+//   --ideal                 wheels do exactly what is commanded
+//   --shortfall M_PER_S     how much slower than commanded (default 0.030;
+//                           the real robot on the floor is nearer 0.046)
+//   --gyro-bias DEG_PER_S   raw gyro offset (default -0.27)
+//   --no-gyro               leave the raw gyro block out of the stream
+//   --bump-at SEC           press the centre bumper for one second at SEC
+//   --cliff-at SEC          report a cliff for one second at SEC
+//   --jam-at SEC            left wheel stops turning from SEC onwards
+//   --freeze-encoders-at SEC  both encoders stop counting from SEC onwards
+//   --wheels-up             report both wheel-drop sensors triggered
+//   --quiet                 do not print received commands
+//
+// When it exits it prints how far each simulated wheel really went.
 
 #include <fcntl.h>
 #include <poll.h>
 #include <termios.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -32,6 +44,7 @@
 #include "drivers/kobuki/frame_parser.hpp"
 #include "drivers/kobuki/packet_builder.hpp"
 #include "drivers/kobuki/protocol.hpp"
+#include "sim/base_model.hpp"
 
 namespace {
 
@@ -40,38 +53,36 @@ using namespace tb;
 volatile std::sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
 
-// Inverse of kobuki::to_base_control: speed + radius back to (v, w).
-void to_body_velocity(const kobuki::BaseControl& cmd, double& v, double& w) {
-    const double speed = cmd.speed_mm_s / 1000.0;
-    const double half_base = kobuki::kWheelBaseM / 2.0;
-    if (cmd.radius_mm == 0) {                 // straight
-        v = speed;
-        w = 0.0;
-    } else if (cmd.radius_mm == 1 || cmd.radius_mm == -1) {  // spin in place
-        v = 0.0;
-        w = (cmd.radius_mm > 0 ? 1.0 : -1.0) * speed / half_base;
-    } else {                                  // arc; speed is the outer wheel
-        const double r = cmd.radius_mm / 1000.0;
-        w = speed / (r > 0 ? r + half_base : r - half_base);
-        v = w * r;
-    }
-}
-
 bool in_window(double t, double start) { return start >= 0 && t >= start && t < start + 1.0; }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    sim::BaseModelConfig config;
     double bump_at = -1.0;
     double cliff_at = -1.0;
+    double jam_at = -1.0;
+    double freeze_at = -1.0;
+    bool wheels_up = false;
     bool quiet = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--bump-at" && i + 1 < argc) bump_at = std::atof(argv[++i]);
         else if (arg == "--cliff-at" && i + 1 < argc) cliff_at = std::atof(argv[++i]);
+        else if (arg == "--jam-at" && i + 1 < argc) jam_at = std::atof(argv[++i]);
+        else if (arg == "--freeze-encoders-at" && i + 1 < argc) freeze_at = std::atof(argv[++i]);
+        else if (arg == "--shortfall" && i + 1 < argc) config.shortfall_m_s = std::atof(argv[++i]);
+        else if (arg == "--gyro-bias" && i + 1 < argc) config.gyro_bias_deg_s = std::atof(argv[++i]);
+        else if (arg == "--no-gyro") config.has_gyro = false;
+        else if (arg == "--ideal") config.ideal = true;
+        else if (arg == "--wheels-up") wheels_up = true;
         else if (arg == "--quiet") quiet = true;
         else {
-            std::fprintf(stderr, "usage: %s [--bump-at SEC] [--cliff-at SEC] [--quiet]\n", argv[0]);
+            std::fprintf(stderr,
+                         "usage: %s [--ideal] [--shortfall M_PER_S] [--gyro-bias DEG_PER_S] "
+                         "[--no-gyro] [--bump-at SEC] [--cliff-at SEC] [--jam-at SEC] "
+                         "[--freeze-encoders-at SEC] [--wheels-up] [--quiet]\n",
+                         argv[0]);
             return 2;
         }
     }
@@ -93,13 +104,9 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 
-    // Simulated robot state
-    double left_ticks = 0.0;
-    double right_ticks = 0.0;
-    double heading_rad = 0.0;
-    double v = 0.0;
-    double w = 0.0;
+    sim::BaseModel robot(config);
     kobuki::FrameParser parser;
+    int peak_command_mm_s = 0;
 
     const core::TimeNs start = core::now_ns();
     core::TimeNs next_send = start;
@@ -122,7 +129,8 @@ int main(int argc, char** argv) {
                     kobuki::BaseControl cmd;
                     cmd.speed_mm_s = static_cast<std::int16_t>(payload[2] | (payload[3] << 8));
                     cmd.radius_mm = static_cast<std::int16_t>(payload[4] | (payload[5] << 8));
-                    to_body_velocity(cmd, v, w);
+                    robot.command(cmd);
+                    peak_command_mm_s = std::max(peak_command_mm_s, std::abs(cmd.speed_mm_s));
                     if (!quiet && (cmd.speed_mm_s != 0 || cycle % 50 == 0)) {
                         std::printf("cmd speed=%5d mm/s radius=%6d mm\n", cmd.speed_mm_s, cmd.radius_mm);
                     }
@@ -136,35 +144,30 @@ int main(int argc, char** argv) {
         ++cycle;
 
         // ---- Advance the simulated robot by one period ----
-        const double dt = static_cast<double>(kPeriod) / core::kNsPerSec;
-        const double half_base = kobuki::kWheelBaseM / 2.0;
-        left_ticks += (v - w * half_base) * dt / kobuki::kMetersPerTick;
-        right_ticks += (v + w * half_base) * dt / kobuki::kMetersPerTick;
-        heading_rad += w * dt;
+        const double t = robot.time_s();
+        robot.set_bumper(in_window(t, bump_at) ? kobuki::bumper::kCenter : std::uint8_t{0});
+        robot.set_cliff(in_window(t, cliff_at) ? kobuki::cliff::kCenter : std::uint8_t{0});
+        constexpr std::uint8_t kBothWheels =
+            kobuki::wheel_drop::kLeft | kobuki::wheel_drop::kRight;
+        robot.set_wheel_drop(wheels_up ? kBothWheels : std::uint8_t{0});
+        robot.jam_left_wheel(jam_at >= 0 && t >= jam_at);
+        robot.freeze_encoders(freeze_at >= 0 && t >= freeze_at);
+        robot.step(static_cast<double>(kPeriod) / core::kNsPerSec);
 
-        const double t = static_cast<double>(core::now_ns() - start) / core::kNsPerSec;
-
-        kobuki::BasicSensorData basic;
-        basic.timestamp_ms = static_cast<std::uint16_t>((core::now_ns() - start) / core::kNsPerMs);
-        basic.bumper = in_window(t, bump_at) ? kobuki::bumper::kCenter : 0;
-        basic.cliff = in_window(t, cliff_at) ? kobuki::cliff::kCenter : 0;
-        basic.left_encoder = static_cast<std::uint16_t>(static_cast<long long>(left_ticks) & 0xFFFF);
-        basic.right_encoder = static_cast<std::uint16_t>(static_cast<long long>(right_ticks) & 0xFFFF);
-        basic.battery_decivolts = 160;
-
-        kobuki::Inertial inertial;
-        const double heading_deg = std::remainder(heading_rad * 180.0 / M_PI, 360.0);
-        inertial.angle_centideg = static_cast<std::int16_t>(heading_deg * 100.0);
-        inertial.angle_rate_centideg = static_cast<std::int16_t>(w * 180.0 / M_PI * 100.0);
-
+        const kobuki::Feedback fb = robot.feedback();
         kobuki::PacketBuilder packet;
-        packet.add_basic_sensor_data(basic);
-        packet.add_inertial(inertial);
+        packet.add_basic_sensor_data(fb.basic);
+        packet.add_inertial(fb.inertial);
+        if (fb.has_raw_gyro) packet.add_raw_gyro(fb.raw_gyro);
         const auto bytes = packet.finish();
         if (::write(master, bytes.data(), bytes.size()) < 0) {
             // Nobody has the port open yet; that is fine, keep ticking.
         }
     }
+    std::printf("\nsimulated robot really went: left %.3f m, right %.3f m, turned %+.2f deg; "
+                "peak command %d mm/s\n",
+                robot.left_travel_m(), robot.right_travel_m(), robot.heading_deg(),
+                peak_command_mm_s);
     ::close(master);
     return 0;
 }

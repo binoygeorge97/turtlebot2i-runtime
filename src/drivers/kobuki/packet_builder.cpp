@@ -54,6 +54,19 @@ void PacketBuilder::add_basic_sensor_data(const BasicSensorData& d) {
     put_u8(d.over_current);
 }
 
+void PacketBuilder::add_raw_gyro(const RawGyro& d) {
+    const std::uint8_t n = std::min<std::uint8_t>(d.sample_count, kMaxGyroSamples);
+    begin_subpayload(static_cast<std::uint8_t>(FeedbackId::RawGyro),
+                     static_cast<std::uint8_t>(2 + 6 * n));
+    put_u8(d.frame_id);
+    put_u8(static_cast<std::uint8_t>(3 * n));
+    for (std::uint8_t k = 0; k < n; ++k) {
+        put_u16(static_cast<std::uint16_t>(d.samples[k].x));
+        put_u16(static_cast<std::uint16_t>(d.samples[k].y));
+        put_u16(static_cast<std::uint16_t>(d.samples[k].z));
+    }
+}
+
 void PacketBuilder::add_inertial(const Inertial& d) {
     begin_subpayload(static_cast<std::uint8_t>(FeedbackId::Inertial), 7);
     put_u16(static_cast<std::uint16_t>(d.angle_centideg));
@@ -86,10 +99,14 @@ BaseControl to_base_control(double v, double w) noexcept {
     };
 
     // Radius: 0 = straight, +-1 = spin in place, otherwise arc radius in mm.
+    // An arc tighter than 1.5 mm would round to 0 ("straight") or +-1
+    // ("spin"), so it is sent as the spin it very nearly is. Without this, a
+    // spin with a trace of forward speed would go out as a straight drive.
     double radius_mm = 0.0;
     if (std::abs(w) < kEpsilon) {
         radius_mm = 0.0;
-    } else if (std::abs(v) < kEpsilon) {
+    } else if (std::abs(v) < kEpsilon || std::abs(v * 1000.0 / w) < 1.5) {
+        v = 0.0;
         radius_mm = (w > 0.0) ? 1.0 : -1.0;
     } else {
         radius_mm = v * 1000.0 / w;

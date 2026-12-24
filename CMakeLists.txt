@@ -49,9 +49,13 @@ add_library(tb_kobuki
   src/drivers/kobuki/serial_port.cpp)
 target_link_libraries(tb_kobuki PUBLIC tb_core)
 
-# control: safety supervisor and the per-tick base controller
+# control: safety supervisor, wheel speed correction, gyro heading and the
+# per-tick base controller
 add_library(tb_control
   src/control/safety_supervisor.cpp
+  src/control/odometry.cpp
+  src/control/speed_corrector.cpp
+  src/control/drive_corrector.cpp
   src/control/base_controller.cpp)
 target_link_libraries(tb_control PUBLIC tb_kobuki)
 
@@ -74,6 +78,10 @@ target_link_libraries(fake_kobuki PRIVATE tb_kobuki)
 add_executable(kobuki_monitor tools/kobuki_monitor.cpp)
 target_link_libraries(kobuki_monitor PRIVATE tb_kobuki)
 
+# First motion test: one short, slow, capped wheel run with the robot propped up
+add_executable(kobuki_wheel_test tools/kobuki_wheel_test.cpp)
+target_link_libraries(kobuki_wheel_test PRIVATE tb_control)
+
 # ---------------------------------------------------------------------------
 # Tests:  ctest --output-on-failure   (or run ./unit_tests directly)
 # ---------------------------------------------------------------------------
@@ -82,6 +90,7 @@ add_executable(unit_tests
   tests/run_tests.cpp
   tests/test_core.cpp
   tests/test_kobuki.cpp
-  tests/test_control.cpp)
+  tests/test_control.cpp
+  tests/test_drive.cpp)
 target_link_libraries(unit_tests PRIVATE tb_control)
 add_test(NAME unit_tests COMMAND unit_tests)

@@ -7,7 +7,10 @@
 //   3. Else if the operator's command
 //      is older than kStaleAfter       -> ramp towards zero.
 //   4. Else                             -> ramp towards the requested velocity.
-//   5. Convert (v, w) to the Kobuki's speed + radius form.
+//   5. Correct for the wheels running slower than commanded, using the
+//      encoders (DriveCorrector). A wheel that will not turn, or runs away,
+//      latches a fault like a bumper does.
+//   6. Convert (v, w) to the Kobuki's speed + radius form.
 //
 // "Ramp" means acceleration limits: the commanded speed changes by at most
 // max_accel * dt per tick, which protects the gearbox and keeps the robot
@@ -18,6 +21,7 @@
 
 #pragma once
 
+#include "control/drive_corrector.hpp"
 #include "control/messages.hpp"
 #include "control/safety_supervisor.hpp"
 #include "core/clock.hpp"
@@ -31,6 +35,13 @@ struct BaseLimits {
     double max_accel_m_s2 = 1.0;
     double max_alpha_rad_s2 = 4.0;
     core::TimeNs stale_after_ns = 100 * core::kNsPerMs;
+
+    // Use the encoders to make the wheels reach the requested speed. The
+    // command sent to a wheel may then be larger than the requested speed
+    // (by a bounded amount, see speed_corrector.hpp) but never larger than
+    // max_wheel_command_m_s.
+    bool speed_correction = true;
+    double max_wheel_command_m_s = 0.7;
 };
 
 class BaseController {
@@ -46,10 +57,12 @@ public:
 
     SafetySupervisor& safety() noexcept { return safety_; }
     const BaseLimits& limits() const noexcept { return limits_; }
+    const DriveCorrector& drive() const noexcept { return drive_; }
 
 private:
     BaseLimits limits_;
     SafetySupervisor safety_;
+    DriveCorrector drive_;
 
     double v_ = 0.0;               // last commanded velocity (after limits)
     double w_ = 0.0;

@@ -118,6 +118,61 @@ packet period (host clock)   n=501      p50<= 19.990 ms  p99<= 20.280 ms  max= 2
 The first 324 bytes of such a capture are checked in as
 `tests/kobuki_capture.hpp`, and the unit tests decode them.
 
+## First motion: the wheel test
+
+Prop the robot up so both wheels are off the floor, then:
+
+```bash
+./build/kobuki_wheel_test --port /dev/ttyUSB0 --wheels-off-floor
+```
+
+It listens for 0.5 s, turns both wheels forward at 0.05 m/s for 2 s with
+0.5 s ramps, sends zero velocity, and prints how far each wheel turned
+(about 0.075 m each). `--spin` turns the wheels in opposite directions,
+`--reverse` flips the direction, and `--speed` / `--seconds` change the run
+within hard limits of 0.10 m/s and 5 s.
+
+It stops on Ctrl-C, a closed terminal or SSH session, a bumper press (tap
+the bumper to stop it by hand), motor over-current, 100 ms without a packet,
+and the time limit. A guard process sends the stop if the program itself is
+killed. All of this has been exercised against `fake_kobuki`.
+
+For a drive on the floor, replace `--wheels-off-floor` with `--on-floor`. The
+base's sensors must agree with the flag: wheels-up needs both wheel-drop
+sensors triggered, while on-floor needs no wheel-drop, no cliff and the
+charger unplugged, and stops the moment the robot is lifted or reaches an edge.
+
+## Driving at the speed that was asked for
+
+The real base runs slower than commanded: asked for 100 mm/s it does 55-75,
+asked for 50 it does about 22. Its gyro also has an offset it does not
+remove, so its own heading drifts 0.1-0.3 deg/s while standing still.
+`src/control/` corrects both:
+
+- `odometry.hpp`: wheel speeds from the encoders, and a heading integrated
+  from the raw gyro with the offset measured whenever the robot is at rest.
+- `speed_corrector.hpp`: one per wheel. Adds to the command until the
+  measured speed matches the target. The extra is bounded, the result never
+  exceeds the caller's cap, and a wheel that will not turn (jammed, or its
+  encoder stopped counting) or that runs away is reported instead of pushed.
+- `drive_corrector.hpp`: the two together. `BaseController` uses it on every
+  tick (`BaseLimits::speed_correction`), and so does the wheel test:
+
+```bash
+./build/kobuki_wheel_test --port /dev/ttyUSB0 --wheels-off-floor --closed-loop
+```
+
+With `--closed-loop`, `--speed` is the speed the wheels should really reach.
+The 0.10 m/s cap still applies to what goes on the wire, so on this robot
+targets up to about 0.05 m/s can be met.
+
+So far this is proven only against the simulated base
+(`src/sim/base_model.hpp`), which copies the real robot's shortfall and gyro
+offset. `fake_kobuki` uses the same model; `--ideal` gives the old perfect
+robot, and `--jam-at`, `--freeze-encoders-at`, `--no-gyro` and `--shortfall`
+exercise the failure paths. In simulation a 0.05 m/s, 4 s run covers 0.083 m
+uncorrected and 0.168 m corrected, against a target of 0.175 m.
+
 ## Run on the robot
 
 ```bash
@@ -143,6 +198,7 @@ numbers are the phase 1 deliverable.)
 | Event | Response | Resumes when |
 | --- | --- | --- |
 | Bumper, cliff, wheel drop, motor over-current | Velocity 0 on the same tick, fault latched | Cause gone **and** operator presses `c` |
+| A wheel not turning for 0.6 s while asked to, or running well above what was asked for 0.5 s | Velocity 0, fault latched | Operator presses `c` |
 | 3 control ticks in a row over 5 ms | Velocity 0, fault latched | Loop back on time **and** operator presses `c` |
 | Operator command older than 100 ms | Ramp down to 0 | A fresh command arrives |
 | No packet from the base for 60 ms | Link marked lost, zero commands sent | Packets resume |
