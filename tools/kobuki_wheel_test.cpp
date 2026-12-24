@@ -3,7 +3,7 @@
 // The first program allowed to move the base: one short, slow wheel run with
 // the robot propped up so the wheels spin in the air.
 //
-//   kobuki_wheel_test --port /dev/ttyUSB0 --wheels-off-floor
+//   kobuki_wheel_test --port /dev/ttyUSB0 --wheels-off-floor | --on-floor
 //                     [--speed 0.05] [--seconds 2] [--spin] [--reverse]
 //                     [--log FILE]
 //
@@ -32,8 +32,13 @@
 // program dies for any reason, even kill -9 or a crash, the guard notices
 // and sends the stop itself.
 //
-// --port has no default and --wheels-off-floor is required, so it cannot be
-// started by a stray command.
+// --port has no default and exactly one of --wheels-off-floor / --on-floor is
+// required, so it cannot be started by a stray command. The base's own
+// sensors must agree with the flag:
+//
+//   --wheels-off-floor  both wheel-drop sensors must be triggered
+//   --on-floor          no wheel-drop, no cliff, charger unplugged; lifting
+//                       the robot or reaching an edge stops the run
 
 #include <sys/types.h>
 #include <unistd.h>
@@ -130,7 +135,7 @@ constexpr std::size_t kMaxLogRows = 512;
 
 [[noreturn]] void usage(const char* argv0) {
     std::fprintf(stderr,
-                 "usage: %s --port PATH --wheels-off-floor [--speed M_PER_S] "
+                 "usage: %s --port PATH (--wheels-off-floor | --on-floor) [--speed M_PER_S] "
                  "[--seconds N] [--spin] [--reverse] [--log FILE]\n"
                  "  speed is capped at %.2f m/s, seconds at %.0f\n",
                  argv0, kMaxSpeed, kMaxSeconds);
@@ -142,7 +147,8 @@ constexpr std::size_t kMaxLogRows = 512;
 int main(int argc, char** argv) {
     std::string port_path;
     std::string log_path;
-    bool confirmed = false;
+    bool wheels_up = false;
+    bool on_floor = false;
     bool spin = false;
     bool reverse = false;
     double speed = 0.05;
@@ -150,7 +156,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--port" && i + 1 < argc) port_path = argv[++i];
-        else if (arg == "--wheels-off-floor") confirmed = true;
+        else if (arg == "--wheels-off-floor") wheels_up = true;
+        else if (arg == "--on-floor") on_floor = true;
         else if (arg == "--speed" && i + 1 < argc) speed = std::atof(argv[++i]);
         else if (arg == "--seconds" && i + 1 < argc) seconds = std::atof(argv[++i]);
         else if (arg == "--spin") spin = true;
@@ -159,10 +166,10 @@ int main(int argc, char** argv) {
         else usage(argv[0]);
     }
     if (port_path.empty()) usage(argv[0]);
-    if (!confirmed) {
+    if (wheels_up == on_floor) {
         std::fprintf(stderr,
-                     "refusing to move: prop the robot up so both wheels are off the "
-                     "floor, then add --wheels-off-floor\n");
+                     "refusing to move: say where the robot is with exactly one of "
+                     "--wheels-off-floor (propped up) or --on-floor\n");
         return 2;
     }
     if (!(speed > 0.0) || speed > kMaxSpeed) {
@@ -207,6 +214,7 @@ int main(int argc, char** argv) {
     core::TimeNs move_start = 0;
     kobuki::BaseControl last_cmd{};
 
+    constexpr std::uint8_t both_wheels = kobuki::wheel_drop::kLeft | kobuki::wheel_drop::kRight;
     enum class Phase { Listen, Move, Settle, Done };
     Phase phase = Phase::Listen;
     const core::TimeNs start = core::now_ns();
@@ -242,6 +250,15 @@ int main(int argc, char** argv) {
         else if (now - last_packet > kLinkTimeoutNs) abort_reason = "no packets from the base";
         else if (have_first && last.basic.bumper != 0) abort_reason = "bumper pressed";
         else if (have_first && last.basic.over_current != 0) abort_reason = "motor over-current";
+        // The base's sensors must keep agreeing with where we were told it is.
+        else if (have_first && wheels_up && last.basic.wheel_drop != both_wheels)
+            abort_reason = "a wheel is touching down (wheel-drop sensor released)";
+        else if (have_first && on_floor && last.basic.wheel_drop != 0)
+            abort_reason = "a wheel has dropped (robot lifted or over an edge)";
+        else if (have_first && on_floor && last.basic.cliff != 0)
+            abort_reason = "cliff sensor triggered";
+        else if (have_first && on_floor && last.basic.charger != kobuki::charger::kDischarging)
+            abort_reason = "charger is plugged in";
         // Belt and braces: never run past the limits whatever the phase logic does.
         else if (now - start >
                  kListenNs + static_cast<core::TimeNs>(kMaxSeconds * core::kNsPerSec) + kSettleNs)
@@ -334,6 +351,11 @@ int main(int argc, char** argv) {
     std::printf("\n--- wheel test: %s ---\n", stop_reason);
     std::printf("left wheel:  %+6d ticks = %+.3f m\n", left, left * kobuki::kMetersPerTick);
     std::printf("right wheel: %+6d ticks = %+.3f m\n", right, right * kobuki::kMetersPerTick);
+    if (first.has_inertial && last.has_inertial) {
+        const auto turned = static_cast<std::int16_t>(last.inertial.angle_centideg -
+                                                      first.inertial.angle_centideg);
+        std::printf("gyro heading change: %+.2f deg (includes gyro drift)\n", turned / 100.0);
+    }
     std::printf("expected about %.3f m per wheel for a full run%s\n", expected_m,
                 spin ? " (opposite signs for a spin)" : "");
     std::printf("peak PWM %d, peak motor current %d mA, packets ok %llu, checksum errors %llu\n",

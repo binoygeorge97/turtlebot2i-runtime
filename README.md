@@ -137,6 +137,11 @@ the bumper to stop it by hand), motor over-current, 100 ms without a packet,
 and the time limit. A guard process sends the stop if the program itself is
 killed. All of this has been exercised against `fake_kobuki`.
 
+For a drive on the floor, replace `--wheels-off-floor` with `--on-floor`. The
+base's sensors must agree with the flag: wheels-up needs both wheel-drop
+sensors triggered, while on-floor needs no wheel-drop, no cliff and the
+charger unplugged, and stops the moment the robot is lifted or reaches an edge.
+
 ## Run on the robot
 
 ```bash
