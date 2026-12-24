@@ -1,6 +1,7 @@
 // test_clearance.cpp — perception/depth_clearance.hpp against drawn scenes:
 // a flat floor seen from the Astra's place on the robot, with boxes on it.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -184,4 +185,257 @@ TEST(clearance_message_is_16_bytes_and_starts_like_the_old_one) {
     std::uint16_t nearest = 0;
     std::memcpy(&nearest, bytes + 10, 2);
     CHECK_EQ(nearest, 1234);  // the first 12 bytes are the old message
+}
+
+// ---- Is that plane the floor? ------------------------------------------------
+
+TEST(floor_seen_from_the_mounting_is_plausible_and_others_are_not) {
+    const FloorLimits limits;
+    CHECK(floor_problem(floor_of(draw({})), limits) == nullptr);
+    CHECK(floor_problem(floor_of(draw({}, 0.341, 6.5)), limits) == nullptr);  // as fitted on the robot
+    CHECK(floor_problem(floor_of(draw({}, 0.33, 8.0)), limits) == nullptr);   // knocked a little
+    // A platform 10 cm high filling the view, or the same seen as "the robot
+    // was lowered": either way not where the floor has to be.
+    CHECK(floor_problem(floor_of(draw({}, 0.23, 6.5)), limits) != nullptr);
+    CHECK(floor_problem(floor_of(draw({}, 0.45, 6.5)), limits) != nullptr);   // a drop, or a prop
+    CHECK(floor_problem(floor_of(draw({}, 0.33, 14.0)), limits) != nullptr);  // camera knocked hard
+    CHECK(floor_problem(floor_of(draw({}, 0.33, 1.0)), limits) != nullptr);
+    // What the robot's fit gave with a bag in view: 5.6 cm.
+    Plane bag;
+    bag.c = -0.056;
+    CHECK(floor_problem(bag, limits) != nullptr);
+    CHECK(floor_problem(bag, FloorLimits::propped()) != nullptr);
+    // Propped up 10 cm is fine for a propped-up session only.
+    CHECK(floor_problem(floor_of(draw({}, 0.43, 6.5)), FloorLimits::propped()) == nullptr);
+    CHECK(floor_problem(floor_of(draw({}, 0.43, 6.5)), limits) != nullptr);
+    // A camera mounted elsewhere brings its own numbers.
+    CHECK(floor_problem(floor_of(draw({}, 0.50, 15.0)), FloorLimits::mounted(0.50, 15.0)) == nullptr);
+}
+
+// ---- The watcher, frame by frame ---------------------------------------------
+
+namespace {
+
+struct WatcherRig {
+    ClearanceWatcher watcher;
+    WatcherOutput last;
+    std::vector<WatcherEvent> events;
+
+    explicit WatcherRig(WatcherConfig config = {}) : watcher(config) {}
+
+    // Show the watcher the same scene for a number of frames (30 = a second).
+    void show(const std::vector<std::uint16_t>& frame, int frames) {
+        for (int i = 0; i < frames; ++i) {
+            last = watcher.add_frame(frame.data());
+            if (last.event != WatcherEvent::None) events.push_back(last.event);
+        }
+    }
+    bool saw(WatcherEvent e) const {
+        return std::find(events.begin(), events.end(), e) != events.end();
+    }
+};
+
+const std::vector<Box> kNoBoxes;
+
+}  // namespace
+
+TEST(watcher_finds_the_floor_and_reports_clear) {
+    WatcherRig rig;
+    const auto floor = draw({});
+    rig.show(floor, 20);
+    CHECK(!rig.last.clear && rig.last.reason == reason::kCalibrating);  // warm-up
+    rig.show(floor, 20);
+    CHECK(rig.saw(WatcherEvent::FloorFound));
+    CHECK(rig.watcher.watching());
+    CHECK_NEAR(rig.watcher.floor().camera_height_m(), 0.33, 0.005);
+    CHECK(rig.watcher.watched_pixels() > 1000);
+    rig.show(floor, 30);
+    CHECK(rig.last.clear && rig.last.reason == reason::kClear);
+    CHECK_NEAR(rig.last.floor_shift, 0.0, 0.01);
+}
+
+TEST(watcher_stops_for_an_obstacle_and_a_blocked_view_then_carries_on) {
+    WatcherRig rig;
+    rig.show(draw({}), 60);
+    CHECK(rig.last.clear);
+    // A box 70 cm ahead.
+    rig.show(draw({{-0.15, 0.15, 0.70, 0.90, 0.30}}), 30);
+    CHECK(!rig.last.clear && rig.last.reason == reason::kObstacleAhead);
+    // Something right in front of the lens: nearer than the camera can measure.
+    rig.show(draw({{-1.0, 1.0, 0.20, 0.30, 1.0}}), 30);
+    CHECK(!rig.last.clear);
+    CHECK(rig.last.reason == reason::kImageEmpty || rig.last.reason == reason::kFloorHidden);
+    // Both gone: clear again, and nothing was taken for a camera move.
+    rig.show(draw({}), 30);
+    CHECK(rig.last.clear);
+    CHECK(!rig.saw(WatcherEvent::CameraMoved));
+}
+
+TEST(watcher_does_not_start_on_a_surface_that_is_not_the_floor) {
+    // Propped up with a big bag in view (what happened on the robot): the
+    // bag's top, 12 cm under the camera, fills the lower image.
+    {
+        WatcherRig rig;
+        rig.show(draw({{-1.5, 1.5, 0.3, 3.0, 0.31}}, 0.43, 6.5), 60);
+        CHECK(rig.saw(WatcherEvent::CannotStart));
+        CHECK(rig.watcher.failed());
+        CHECK(!rig.last.clear);
+        CHECK(!rig.watcher.problem().empty());
+    }
+    // The same prop and bag with the propped-up limits: still refused.
+    {
+        WatcherConfig config;
+        config.limits = FloorLimits::propped();
+        WatcherRig rig(config);
+        rig.show(draw({{-1.5, 1.5, 0.3, 3.0, 0.31}}, 0.43, 6.5), 60);
+        CHECK(rig.saw(WatcherEvent::CannotStart));
+    }
+    // Propped up with a clear view: starts only when told it is propped up.
+    {
+        WatcherRig strict;
+        strict.show(draw({}, 0.43, 6.5), 60);
+        CHECK(strict.saw(WatcherEvent::CannotStart));
+        WatcherConfig config;
+        config.limits = FloorLimits::propped();
+        WatcherRig propped(config);
+        propped.show(draw({}, 0.43, 6.5), 90);
+        CHECK(propped.saw(WatcherEvent::FloorFound));
+        CHECK(propped.last.clear);
+    }
+    // A box close in front hiding most of the floor at start-up.
+    {
+        WatcherRig rig;
+        rig.show(draw({{-0.6, 0.6, 0.62, 0.80, 0.5}}), 60);
+        CHECK(rig.saw(WatcherEvent::CannotStart));
+    }
+    // The scene changing while it calibrates.
+    {
+        WatcherConfig config;
+        config.limits = FloorLimits::propped();
+        WatcherRig rig(config);
+        rig.show(draw({}, 0.30, 6.5), 30);
+        rig.show(draw({}, 0.40, 6.5), 10);
+        CHECK(rig.saw(WatcherEvent::CannotStart));
+    }
+}
+
+TEST(watcher_notices_the_camera_knocked_and_finds_the_floor_again_by_itself) {
+    WatcherRig rig;
+    rig.show(draw({}), 60);
+    CHECK(rig.last.clear);
+    // Knocked 3.5 degrees further down: the floor now reads 14% nearer.
+    const auto knocked = draw({}, 0.33, 10.0);
+    rig.show(knocked, 35);
+    CHECK(rig.saw(WatcherEvent::CameraMoved));
+    CHECK(!rig.last.clear && rig.last.reason == reason::kCameraMoved);
+    // Within a second it has a new floor, with no restart.
+    rig.show(knocked, 30);
+    CHECK(rig.saw(WatcherEvent::FloorFoundAgain));
+    CHECK(rig.last.clear);
+    CHECK_NEAR(rig.watcher.floor().tilt_up_deg(), -10.0, 0.3);
+    // And it still sees an obstacle, measured from the new floor.
+    rig.show(draw({{-0.15, 0.15, 0.70, 0.90, 0.30}}, 0.33, 10.0), 10);
+    CHECK(!rig.last.clear && rig.last.reason == reason::kObstacleAhead);
+}
+
+TEST(watcher_stays_not_clear_while_no_plausible_floor_is_in_view) {
+    WatcherRig rig;
+    rig.show(draw({}), 60);
+    CHECK(rig.last.clear);
+    // Knocked far out of place: 16 degrees down is not the mounting.
+    const auto far_off = draw({}, 0.33, 16.0);
+    rig.show(far_off, 300);  // ten seconds
+    CHECK(rig.saw(WatcherEvent::CameraMoved));
+    CHECK(rig.saw(WatcherEvent::StillNoFloor));
+    CHECK(!rig.saw(WatcherEvent::FloorFoundAgain));
+    CHECK(!rig.last.clear);
+    CHECK(rig.watcher.camera_moved());
+    CHECK(!rig.watcher.problem().empty());
+    // Put back roughly where it was: carries on by itself.
+    rig.show(draw({}, 0.33, 7.0), 60);
+    CHECK(rig.last.clear);
+}
+
+TEST(watcher_never_takes_a_platform_or_a_drop_for_the_floor) {
+    // The robot has turned on the spot and now faces a platform 8 cm high
+    // that fills its view. From depth alone that looks like "the camera was
+    // lowered 8 cm". It must not become the new floor.
+    {
+        WatcherRig rig;
+        rig.show(draw({}), 60);
+        rig.show(draw({{-2.0, 2.0, 0.3, 4.0, 0.08}}), 300);
+        CHECK(!rig.last.clear);
+        CHECK(!rig.saw(WatcherEvent::FloorFoundAgain));
+    }
+    // The floor ahead is 15 cm lower (a step down that fills the view).
+    {
+        WatcherRig rig;
+        rig.show(draw({}), 60);
+        rig.show(draw({}, 0.48, 6.5), 300);
+        CHECK(!rig.last.clear);
+        CHECK(!rig.saw(WatcherEvent::FloorFoundAgain));
+    }
+}
+
+TEST(watcher_recovers_when_the_floor_reads_as_before_again) {
+    WatcherRig rig;
+    rig.show(draw({}), 60);
+    // The robot is lifted for a moment and put back down.
+    rig.show(draw({}, 0.55, 6.5), 60);
+    CHECK(rig.saw(WatcherEvent::CameraMoved));
+    CHECK(!rig.last.clear);
+    rig.show(draw({}), 60);
+    CHECK(rig.last.clear);
+    CHECK(rig.saw(WatcherEvent::FloorBack) || rig.saw(WatcherEvent::FloorFoundAgain));
+}
+
+TEST(watcher_started_on_a_bag_finds_the_real_floor_when_the_bag_is_taken_away) {
+    // The robot's own case, 2026-12-24: propped up, a big bag in view at
+    // start-up. Its top is low enough to pass for the floor under the
+    // propped-up limits, so the watcher starts on it.
+    WatcherConfig config;
+    config.limits = FloorLimits::propped();
+    WatcherRig rig(config);
+    rig.show(draw({{-1.5, 1.5, 0.3, 3.0, 0.10}}, 0.43, 6.5), 60);
+    CHECK(rig.saw(WatcherEvent::FloorFound));
+    CHECK_NEAR(rig.watcher.floor().camera_height_m(), 0.33, 0.01);  // the bag's top
+    // The bag is taken away: the "floor" now reads about 30% farther.
+    const auto real_floor = draw({}, 0.43, 6.5);
+    rig.show(real_floor, 35);
+    CHECK(rig.saw(WatcherEvent::CameraMoved));
+    CHECK(rig.last.floor_shift > 0.2);
+    CHECK(!rig.last.clear);
+    // No restart needed: it finds the real floor and carries on.
+    rig.show(real_floor, 30);
+    CHECK(rig.saw(WatcherEvent::FloorFoundAgain));
+    CHECK(rig.last.clear);
+    CHECK_NEAR(rig.watcher.floor().camera_height_m(), 0.43, 0.01);
+}
+
+TEST(box_or_wall_in_the_strip_is_an_obstacle_not_a_camera_move) {
+    // A wide box 1 m ahead covers most of the watched floor beyond it. The
+    // floor in front of it still reads as it did, so the camera has not moved.
+    {
+        WatcherRig rig;
+        rig.show(draw({}), 60);
+        rig.show(draw({{-0.6, 0.6, 1.00, 1.20, 0.50}}), 150);
+        CHECK(!rig.saw(WatcherEvent::CameraMoved));
+        CHECK(rig.last.clear);  // further than the stop distance
+        CHECK(rig.last.seen.nearest_mm >= 900 && rig.last.seen.nearest_mm <= 1000);
+        rig.show(draw({{-0.6, 0.6, 0.72, 0.92, 0.50}}), 150);
+        CHECK(!rig.saw(WatcherEvent::CameraMoved));
+        CHECK(!rig.last.clear && rig.last.reason == reason::kObstacleAhead);
+        rig.show(draw({}), 30);
+        CHECK(rig.last.clear);
+    }
+    // A wall across everything, 1.5 m ahead.
+    {
+        WatcherRig rig;
+        rig.show(draw({}), 60);
+        const std::size_t watched = rig.watcher.watched_pixels();
+        rig.show(draw({{-3.0, 3.0, 1.50, 1.60, 2.0}}), 150);
+        CHECK(!rig.saw(WatcherEvent::CameraMoved));
+        CHECK(rig.last.clear);
+        CHECK_EQ(rig.watcher.watched_pixels(), watched);  // nothing was re-fitted
+    }
 }

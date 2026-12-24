@@ -241,10 +241,14 @@ floor drive's path of 9 steps and 5 turns ends within 2 cm and 0.4 degrees of
 where it was asked to. The old tool on the same simulated robot ends 28 cm
 and 15 degrees off (on the real floor it was about 6 degrees). Turns of 2 to
 90 degrees end within a degree, and four 20 cm steps sent in a row run as one
-0.8 m drive that never drops below 49 mm/s. **None of this has been on the
-real robot yet.** The real wheels, floor and gyro will differ from the model,
-so the first real session should start wheels-up, then one step and one
-small turn on the floor.
+0.8 m drive that never drops below 49 mm/s.
+
+On the real robot (first session, 2026-12-24, 2.4 m on the floor with no stop
+triggered): 60 cm rolls measured 0.597 to 0.600 m and held heading within
+0.21 degrees by the gyro while the encoders alone drifted up to 3.2; 30
+degree turns gave 29.8 and 29.5; 5 degree turns gave 4.4 and 4.6. What that
+session found wrong was in the obstacle watcher and the drive script, see
+`extras/astra_drive/README.md`.
 
 ## Run on the robot
 
