@@ -204,6 +204,17 @@ watcher() {
   wworld "9000 0.34 16.5
 " "" "$FLOOR" "--on-floor"
   wlog; c fwd 0.10; end
+
+  # A thing nearer than the camera can measure returns nothing. 6 cm wide, it
+  # hides too little of the floor for the floor-share rule.
+  LEG="-0.03 0.03 0.33 0.37 0.60"
+  title "watcher k: a chair leg 35 cm ahead appears, floor-share rule (the default): not noticed"
+  wworld "150 $FLOORCAM\n9000 $FLOORCAM $LEG\n" "" "$FLOOR" "--on-floor"
+  c fwd 0.05; sleep 3; wlast; c fwd 0.05; end
+
+  title "watcher l: the same with --blind-rule dark-stretch: refused after a second, and clear again when it is gone"
+  wworld "150 $FLOORCAM\n150 $FLOORCAM $LEG\n9000 $FLOORCAM\n" "--blind-rule dark-stretch" "$FLOOR" "--on-floor"
+  c fwd 0.05; sleep 3; wlast; c fwd 0.05; sleep 3.5; c fwd 0.05; wlog; end
 }
 
 case "$1" in

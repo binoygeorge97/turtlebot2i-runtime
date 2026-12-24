@@ -140,6 +140,24 @@ class Device {
 public:
     Status open(const char*) { return fake::player().load() ? STATUS_OK : STATUS_ERROR; }
     void close() {}
+    // Orbbec's extensions (infrared gain 11, exposure 12): remembered, with
+    // no effect on the drawn scenes.
+    template <class T>
+    Status getProperty(int id, T* value) const {
+        if (id != 11 && id != 12) return STATUS_ERROR;
+        *value = static_cast<T>(id == 11 ? gain_ : exposure_);
+        return STATUS_OK;
+    }
+    template <class T>
+    Status setProperty(int id, const T& value) {
+        if (id != 11 && id != 12) return STATUS_ERROR;
+        (id == 11 ? gain_ : exposure_) = static_cast<int>(value);
+        return STATUS_OK;
+    }
+
+private:
+    int gain_ = 8;
+    int exposure_ = 1000;
 };
 
 class VideoMode {

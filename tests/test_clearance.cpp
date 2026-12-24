@@ -484,3 +484,174 @@ TEST(watcher_works_with_the_camera_tilted_further_down) {
         CHECK(rig.saw(WatcherEvent::CannotStart));
     }
 }
+
+// ---- The blind rule on a floor that returns little depth ----------------------
+
+namespace {
+
+// The lab's carpet, as recorded on 2026-12-24: most of the floor without a
+// reading, a different set of pixels every frame, and a patch at the bottom
+// of the image that never reads at all.
+std::vector<std::uint16_t> on_carpet(std::vector<std::uint16_t> frame, int frame_number,
+                                     int dead_first_column = 100, int dead_columns = 140,
+                                     int dead_top_row = 360) {
+    for (int v = 244; v < kDepthHeight; ++v) {  // the floor is below the middle of the image
+        for (int u = 0; u < kDepthWidth; ++u) {
+            std::uint32_t h = static_cast<std::uint32_t>(u) * 73856093u ^
+                              static_cast<std::uint32_t>(v) * 19349663u ^
+                              static_cast<std::uint32_t>(frame_number) * 83492791u;
+            h ^= h >> 13;
+            h *= 0x5bd1e995u;
+            h ^= h >> 15;
+            const bool dropped = h % 100 < 70;
+            const bool dead = v >= dead_top_row && u >= dead_first_column &&
+                              u < dead_first_column + dead_columns;
+            if (dropped || dead) frame[static_cast<std::size_t>(v) * kDepthWidth + u] = 0;
+        }
+    }
+    return frame;
+}
+
+// What the camera returns for a thing too close to measure, standing on the
+// floor: nothing, from its top edge down to the bottom of the image.
+std::vector<std::uint16_t> hidden_behind(std::vector<std::uint16_t> frame, double wide, double tall,
+                                         double away, double right = 0.0, double camera = 0.33,
+                                         double down_deg = 6.5) {
+    const double t = down_deg * 3.14159265358979323846 / 180.0;
+    const double up = camera - tall;
+    const double depth = away * std::cos(t) + up * std::sin(t);
+    const double below = up * std::cos(t) - away * std::sin(t);
+    const int top = std::max(0, static_cast<int>(std::ceil(239.5 + kDepthFocalPx * below / depth)));
+    const int first =
+        std::max(0, static_cast<int>(std::ceil(319.5 + kDepthFocalPx * (right - wide / 2) / depth)));
+    const int last = std::min(
+        kDepthWidth - 1, static_cast<int>(std::floor(319.5 + kDepthFocalPx * (right + wide / 2) / depth)));
+    for (int v = top; v < kDepthHeight; ++v) {
+        for (int u = first; u <= last; ++u) frame[static_cast<std::size_t>(v) * kDepthWidth + u] = 0;
+    }
+    return frame;
+}
+
+// A wall 3 m ahead, so that the upper half of the image has readings.
+const std::vector<Box> kRoom = {{-3.0, 3.0, 3.0, 3.1, 2.0}};
+
+WatcherConfig with_rule(BlindRule rule) {
+    WatcherConfig config;
+    config.blind_rule = rule;
+    return config;
+}
+
+}  // namespace
+
+TEST(dark_stretch_rule_drives_on_over_carpet_that_stops_the_floor_share_rule) {
+    const auto room = draw(kRoom);
+    WatcherRig share(with_rule(BlindRule::FloorShare));
+    WatcherRig dark(with_rule(BlindRule::DarkStretch));
+    share.show(room, 60);
+    dark.show(room, 60);
+    CHECK(share.last.clear && dark.last.clear);
+
+    int share_clear = 0, dark_clear = 0;
+    double widest = 0.0;
+    for (int i = 0; i < 150; ++i) {
+        const auto frame = on_carpet(room, i);
+        share.show(frame, 1);
+        dark.show(frame, 1);
+        share_clear += share.last.clear ? 1 : 0;
+        dark_clear += dark.last.clear ? 1 : 0;
+        widest = std::max(widest, dark.last.dark_stretch);
+    }
+    CHECK_EQ(share_clear, 0);  // 70% of the floor without a reading: blind, with nothing there
+    CHECK(share.last.reason == reason::kFloorHidden);
+    CHECK_EQ(dark_clear, 150);
+    // The patch that never reads is 70 columns wide and reaches up to the
+    // floor 1.0 m ahead, where 120 columns block the view.
+    CHECK(widest > 0.5 && widest < 0.7);
+    CHECK(!share.saw(WatcherEvent::CameraMoved) && !dark.saw(WatcherEvent::CameraMoved));
+}
+
+TEST(dark_stretch_rule_stops_for_things_too_close_to_measure) {
+    struct Thing {
+        double wide, tall, away, right;
+    };
+    const Thing things[] = {
+        {0.15, 0.25, 0.30, 0.0},    // a low box: hides the floor out to about 1.2 m
+        {0.30, 0.30, 0.40, 0.0},
+        {0.04, 1.00, 0.30, 0.0},    // a chair leg: narrow, but dark all the way up
+        {0.10, 1.00, 0.30, -0.15},  // half out of view on the left: counts double
+        {0.08, 0.50, 0.30, 0.10},   // off to the right
+        {0.22, 0.22, 0.30, 0.0},    // wide and low: hides the floor only out to 0.9 m
+    };
+    const auto room = draw(kRoom);
+    for (const Thing& thing : things) {
+        WatcherRig rig(with_rule(BlindRule::DarkStretch));
+        rig.show(room, 60);
+        for (int i = 0; i < 60; ++i) rig.show(on_carpet(room, i), 1);
+        CHECK(rig.last.clear);
+
+        // It takes one second without a reading (30 frames) to call a pixel dark.
+        int frames_until_stop = -1;
+        for (int i = 0; i < 45; ++i) {
+            rig.show(hidden_behind(on_carpet(room, 100 + i), thing.wide, thing.tall, thing.away,
+                                   thing.right),
+                     1);
+            if (!rig.last.clear && frames_until_stop < 0) frames_until_stop = i + 1;
+        }
+        CHECK(frames_until_stop >= 28 && frames_until_stop <= 31);
+        CHECK(!rig.last.clear && rig.last.reason == reason::kFloorHidden);
+        CHECK(rig.last.dark_stretch >= 1.0);
+
+        // Taken away: the floor reads again and so does the watcher, at once.
+        for (int i = 0; i < 5; ++i) rig.show(on_carpet(room, 200 + i), 1);
+        CHECK(rig.last.clear);
+    }
+}
+
+TEST(dark_stretch_rule_calls_a_mostly_covered_view_empty) {
+    const auto room = draw(kRoom);
+    WatcherRig rig(with_rule(BlindRule::DarkStretch));
+    rig.show(room, 60);
+    CHECK(rig.last.clear);
+    // Something over the lens that leaves only a quarter of the image.
+    auto covered = room;
+    for (int v = 0; v < kDepthHeight; ++v) {
+        for (int u = 160; u < kDepthWidth; ++u) covered[static_cast<std::size_t>(v) * kDepthWidth + u] = 0;
+    }
+    rig.show(covered, 1);
+    CHECK(!rig.last.clear && rig.last.reason == reason::kImageEmpty);  // without waiting a second
+    rig.show(std::vector<std::uint16_t>(room.size(), 0), 1);
+    CHECK(!rig.last.clear && rig.last.reason == reason::kImageEmpty);
+    rig.show(room, 1);
+    CHECK(rig.last.clear);
+    // A wide, tall thing right in front does the same: no second to wait.
+    rig.show(hidden_behind(room, 0.25, 0.60, 0.25), 1);
+    CHECK(!rig.last.clear && rig.last.reason == reason::kImageEmpty);
+}
+
+TEST(neither_blind_rule_sees_a_low_thing_right_in_front) {
+    // 18 cm tall, 30 cm from the lens: only its top edge is in the image at
+    // all. This is the bottle of 2026-12-24. Only the bumper finds it.
+    const auto room = draw(kRoom);
+    for (BlindRule rule : {BlindRule::FloorShare, BlindRule::DarkStretch}) {
+        WatcherRig rig(with_rule(rule));
+        rig.show(room, 60);
+        rig.show(hidden_behind(room, 0.30, 0.18, 0.30), 60);
+        CHECK(rig.last.clear);
+    }
+}
+
+TEST(blind_rules_agree_on_a_floor_that_reads_well) {
+    // On a good floor the two rules give the same answers for the same things.
+    const auto room = draw(kRoom);
+    for (BlindRule rule : {BlindRule::FloorShare, BlindRule::DarkStretch}) {
+        WatcherRig rig(with_rule(rule));
+        rig.show(room, 60);
+        CHECK(rig.last.clear);
+        rig.show(draw({kRoom[0], {-0.15, 0.15, 0.70, 0.90, 0.30}}), 40);
+        CHECK(!rig.last.clear && rig.last.reason == reason::kObstacleAhead);
+        rig.show(hidden_behind(room, 0.40, 0.30, 0.30), 40);
+        CHECK(!rig.last.clear && rig.last.reason == reason::kFloorHidden);
+        rig.show(room, 5);
+        CHECK(rig.last.clear);
+    }
+}

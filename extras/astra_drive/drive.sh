@@ -35,6 +35,10 @@
 # session: CAM_TILT=12 drive.sh start
 CAM_HEIGHT=${CAM_HEIGHT:-0.34}   # metres from the floor to the Astra's lens
 CAM_TILT=${CAM_TILT:-4.4}        # degrees the Astra points below level (re-set 2026-12-24)
+# How the watcher decides it cannot see the floor: floor-share (the rule so
+# far; stops on the lab's dark carpet with nothing there) or dark-stretch
+# (see astra_guard.cpp). Change it only once the operator has agreed.
+BLIND_RULE=${BLIND_RULE:-floor-share}
 B=~/turtlebot2i-runtime-wip/build
 G=~/orbbec-openni/guard
 D=~/tools/drive
@@ -64,7 +68,7 @@ case "$1" in
       cd $G || exit 1
       # On a prop the floor is further from the camera than it can be on the floor.
       PROPPED=; [ "$WHERE" = up ] && PROPPED=--propped
-      setsid nohup ./astra_guard --out $G --port $PORT --camera-height $CAM_HEIGHT --camera-tilt-down $CAM_TILT $PROPPED > $D/guard.log 2>&1 < /dev/null &
+      setsid nohup ./astra_guard --out $G --port $PORT --camera-height $CAM_HEIGHT --camera-tilt-down $CAM_TILT --blind-rule $BLIND_RULE $PROPPED > $D/guard.log 2>&1 < /dev/null &
       sleep 5
     fi
     grep -E -A2 "floor found|watching|CANNOT" $D/guard.log | head -8; tail -1 $D/guard.log
@@ -112,5 +116,5 @@ case "$1" in
     [ "$1" = fwd ] && watcher_pid >/dev/null && tail -1 $D/guard.log
     exit $RC
     ;;
-  *) sed -n '2,34p' "$0"; exit 2;;
+  *) sed -n '2,35p' "$0"; exit 2;;
 esac

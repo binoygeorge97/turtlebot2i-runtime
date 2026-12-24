@@ -114,6 +114,10 @@ target_link_libraries(viewer_bridge PRIVATE tb_telemetry tb_mapping)
 add_executable(telemetry_sim tools/telemetry_sim.cpp)
 target_link_libraries(telemetry_sim PRIVATE tb_telemetry)
 
+# Replays recorded depth frames through the obstacle watcher's decision.
+add_executable(watcher_replay tools/watcher_replay.cpp)
+target_include_directories(watcher_replay PRIVATE src)
+
 # ---------------------------------------------------------------------------
 # Tests:  ctest --output-on-failure   (or run ./unit_tests directly)
 # ---------------------------------------------------------------------------

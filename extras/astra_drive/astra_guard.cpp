@@ -49,13 +49,21 @@
 //               [--stop-distance 0.80] [--max-height 0.60]
 //               [--side-width 0.75] [--side-range 1.20]
 //               [--camera-height 0.34] [--camera-tilt-down 6.5] [--propped]
-//               [--no-colour]
+//               [--no-colour] [--blind-rule floor-share|dark-stretch]
 //
 // --camera-height and --camera-tilt-down say where the floor has to be, as
 // measured with the robot on the floor; a fit within 5 cm and 4 degrees of
 // them is accepted. --propped is for the robot standing on a prop with its
 // wheels in the air: the floor may then be 0.25 to 0.60 m below the camera.
 // --no-colour leaves the colour stream off (snapshots are then depth only).
+//
+// --blind-rule chooses how reason 2 is decided. floor-share (the default, and
+// the rule the robot has run so far): more than half of the watched floor
+// without a reading. dark-stretch: a stretch along the image's lower edge
+// that has had no reading at all for a second, which is what a thing too
+// close to measure does and the lab's dark carpet does not; with it the
+// image also counts as empty below 40% with a reading instead of 10%. See
+// BlindRule in depth_clearance.hpp for the measurements behind it.
 //
 // Every 30 s it prints how much processor time it used, split into this
 // file's own loop and the camera library's threads.
@@ -127,6 +135,7 @@ int main(int argc, char** argv) {
     double camera_tilt_down = 6.5;
     bool propped = false;
     bool want_colour = true;
+    std::string blind_rule = "floor-share";
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
@@ -140,13 +149,19 @@ int main(int argc, char** argv) {
         else if (arg == "--camera-tilt-down" && i + 1 < argc) camera_tilt_down = std::atof(argv[++i]);
         else if (arg == "--propped") propped = true;
         else if (arg == "--no-colour") want_colour = false;
+        else if (arg == "--blind-rule" && i + 1 < argc) blind_rule = argv[++i];
         else {
             std::fprintf(stderr, "usage: %s [--port N] [--out DIR] [--half-width M] "
                                  "[--stop-distance M] [--max-height M] [--side-width M] "
                                  "[--side-range M] [--camera-height M] "
-                                 "[--camera-tilt-down DEG] [--propped] [--no-colour]\n", argv[0]);
+                                 "[--camera-tilt-down DEG] [--propped] [--no-colour] "
+                                 "[--blind-rule floor-share|dark-stretch]\n", argv[0]);
             return 2;
         }
+    }
+    if (blind_rule != "floor-share" && blind_rule != "dark-stretch") {
+        std::fprintf(stderr, "--blind-rule is floor-share or dark-stretch\n");
+        return 2;
     }
     perception::WatcherConfig config;
     config.zones.half_width_m = half_width;
@@ -154,6 +169,8 @@ int main(int argc, char** argv) {
     config.zones.side_width_m = side_width;
     config.zones.side_range_m = side_range;
     config.stop_distance_m = stop_distance;
+    config.blind_rule = blind_rule == "dark-stretch" ? perception::BlindRule::DarkStretch
+                                                     : perception::BlindRule::FloorShare;
     config.limits = propped ? perception::FloorLimits::propped(camera_height, camera_tilt_down)
                             : perception::FloorLimits::mounted(camera_height, camera_tilt_down);
     perception::ClearanceWatcher watcher(config);
@@ -356,6 +373,7 @@ int main(int argc, char** argv) {
                             "%.2f m; sides out to %.2f m from the centreline, up to %.2f m ahead\n",
                             2 * half_width, perception::kFloorBandM, max_height, stop_distance,
                             side_width, side_range);
+                std::printf("blind rule: %s\n", blind_rule.c_str());
                 break;
             case perception::WatcherEvent::CannotStart:
                 std::printf("CANNOT START: %s\n", watcher.problem().c_str());
@@ -394,13 +412,15 @@ int main(int argc, char** argv) {
             const int r = out.reason;
             std::printf("%s  nearest in strip %s%d mm  room left %s%d mm, right %s%d mm  "
                         "watched floor blank %2.0f%%  depth valid %2.0f%%  "
-                        "(%d of %d frames clear)  floor shift %+.0f%%\n",
+                        "(%d of %d frames clear)  floor shift %+.0f%%  dark stretch %.0f%% of "
+                        "the limit\n",
                         r == 0 ? "CLEAR  " : r == 1 ? "BLOCKED" : r == 2 ? "BLIND  " : r == 7 ? "MOVED  " : "EMPTY  ",
                         out.seen.nearest_mm == 0 ? "none " : "", out.seen.nearest_mm,
                         out.seen.left_mm == 0 ? "open " : "", out.seen.left_mm,
                         out.seen.right_mm == 0 ? "open " : "", out.seen.right_mm,
                         100.0 * out.blank_share, 100.0 * out.seen.valid / std::max(out.seen.total, 1),
-                        clear_frames, total_frames, 100.0 * out.floor_shift);
+                        clear_frames, total_frames, 100.0 * out.floor_shift,
+                        100.0 * out.dark_stretch);
             last_report = now;
             clear_frames = total_frames = 0;
         }

@@ -48,6 +48,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -319,6 +320,40 @@ inline const char* floor_problem(const Plane& p, const FloorLimits& limits) noex
 
 // ---- The watcher's decision, frame by frame ----------------------------------
 
+// How the watcher decides that it cannot see the floor in front of the robot.
+//
+// FloorShare is the first rule: blind when more than half of the floor pixels
+// that had a reading at calibration have none in this frame. On the lab's
+// carpet (2026-12-24) that stops the robot with nothing there: the dark parts
+// of the carpet return no depth, 45 to 85% of the floor ahead is without a
+// reading, which parts changes from second to second and from place to
+// place, and a third of it never reads at all.
+//
+// DarkStretch asks instead for what a thing too close to measure does and
+// the carpet, in those recordings, never did: it stands on the floor, so it
+// blanks the image from the bottom edge upwards, across its whole width,
+// without a single reading, for as long as it is there. The carpet's holes
+// are ragged: within a second some pixel of nearly every column reads.
+// Measured on 13 recordings of that carpet (two drives, still views with
+// and without things in front), at 10 frames a second: the widest stretch of
+// columns with no reading for a second, from the bottom edge up to where the
+// floor is 0.8 / 0.85 / 0.9 / 1.0 / 1.1 / 1.2 / 1.3 m ahead, was
+// 128 / 115 / 99 / 80 / 56 / 35 / 10 columns of 320 with nothing in front.
+// The limits are 200 / 180 / 150 / 120 / 90 / 60 / 30. At 30 cm from the
+// lens one column is about 1 mm, so that is a thing 3 cm wide if it is tall
+// enough to hide the floor out to 1.3 m (26 cm tall at 30 cm), 13 cm wide if
+// it hides the floor out to 1.0 m (24 cm tall), or 20 cm wide if it only
+// hides the floor out to 0.85 m (22 cm tall).
+//
+// What neither rule sees: a thing nearer than about 0.4 m and lower than
+// about 20 cm is below the image altogether.
+enum class BlindRule { FloorShare, DarkStretch };
+
+struct DarkStretchTier {
+    double floor_range_m;  // the stretch is dark from the bottom edge up to the floor this far ahead
+    int columns;           // and at least this many columns wide (of kDepthWidth / kDepthStep)
+};
+
 struct WatcherConfig {
     ClearanceZones zones;
     FloorLimits limits;
@@ -335,6 +370,28 @@ struct WatcherConfig {
     double unchanged_band = 0.06;        // "reads as it did": within this share
     double unchanged_share_max = 0.25;   // moved only if fewer than this are unchanged
     int check_every_frames = 15;     // twice a second at 30 Hz
+    // That check needs this share of the watched floor pixels to have a
+    // reading. On a floor that returns little (dark carpet) there are few.
+    double moved_min_seen_share = 0.15;
+
+    // ---- When is the view blocked close up (reason 2), or empty (reason 3)? ----
+    BlindRule blind_rule = BlindRule::FloorShare;
+    // FloorShare: this share of the watched floor pixels without a reading.
+    double blank_share_max = 0.5;
+    // The image is empty when less than this share of it has a reading.
+    double empty_valid_share = 0.10;             // with FloorShare
+    double dark_stretch_empty_valid_share = 0.40;  // with DarkStretch
+    // DarkStretch: a pixel is dark when it has had no reading for this many
+    // frames (one second at 30 Hz) ...
+    int seen_window_frames = 30;
+    // ... and the view is blocked when, somewhere along the image's lower
+    // edge, this many adjacent columns (of the 320 looked at) are dark all
+    // the way up from the bottom edge to where the floor is this far ahead.
+    // The taller the dark stretch, the narrower it may be. A stretch that
+    // touches the left or right edge of the image counts double, because
+    // what causes it may reach beyond the view.
+    std::array<DarkStretchTier, 7> dark_tiers = {
+        {{0.8, 200}, {0.85, 180}, {0.9, 150}, {1.0, 120}, {1.1, 90}, {1.2, 60}, {1.3, 30}}};
 };
 
 // Reason codes, as sent in ClearanceMessage::reason. 0 = clear.
@@ -363,20 +420,35 @@ struct WatcherOutput {
     FrameClearance seen;        // valid once calibrated
     double blank_share = 0.0;   // share of the watched floor pixels with no reading
     double floor_shift = 0.0;   // watched floor now / at calibration, minus 1
+    // DarkStretch: the widest dark stretch as a share of what blocks the view
+    // (1.0 or more = blocked), its width in columns and how far ahead the
+    // floor is that it reaches up to.
+    double dark_stretch = 0.0;
+    int dark_columns = 0;
+    double dark_range_m = 0.0;
     WatcherEvent event = WatcherEvent::None;
 };
 
 class ClearanceWatcher {
+    // The pixels looked at: every kDepthStep-th each way.
+    static constexpr int kCols = kDepthWidth / kDepthStep;
+    static constexpr int kRows = kDepthHeight / kDepthStep;
+
 public:
     explicit ClearanceWatcher(WatcherConfig config = {})
         : config_(config),
-          hits_((kDepthWidth / kDepthStep) * (kDepthHeight / kDepthStep), 0),
-          mm_sum_(hits_.size(), 0.0) {}
+          age_(static_cast<std::size_t>(kCols) * kRows, 255),
+          dark_top_(kCols, 0),
+          hits_(static_cast<std::size_t>(kCols) * kRows, 0),
+          mm_sum_(static_cast<std::size_t>(kCols) * kRows, 0.0) {
+        tier_row_.fill(-1);
+    }
 
     // Feed every depth frame (640x480, millimetres, 0 = no reading).
     WatcherOutput add_frame(const std::uint16_t* depth) {
         WatcherOutput out;
         ++frames_;
+        note_readings(depth);
         if (state_ == State::Failed) return out;
 
         if (state_ == State::Starting) {
@@ -410,7 +482,8 @@ public:
                 const std::uint16_t mm = depth[patch_[k]];
                 if (mm != 0) ratios_.push_back(mm / patch_mm_[k]);
             }
-            if (ratios_.size() * 10 >= patch_.size() * 4) {  // enough floor in sight to judge
+            if (static_cast<double>(ratios_.size()) >=
+                config_.moved_min_seen_share * static_cast<double>(patch_.size())) {
                 std::size_t unchanged = 0;
                 for (double r : ratios_) {
                     if (std::abs(r - 1.0) <= config_.unchanged_band) ++unchanged;
@@ -461,12 +534,18 @@ public:
             }
         }
 
-        if (out.seen.valid * 10 < out.seen.total) {
+        const bool dark_rule = config_.blind_rule == BlindRule::DarkStretch && have_tiers_;
+        if (dark_rule) measure_dark_stretch(out);
+        const double empty_share =
+            dark_rule ? config_.dark_stretch_empty_valid_share : config_.empty_valid_share;
+        const bool blind =
+            dark_rule ? out.dark_stretch >= 1.0 : out.blank_share > config_.blank_share_max;
+        if (out.seen.valid < empty_share * out.seen.total) {
             out.reason = reason::kImageEmpty;
         } else if (out.seen.nearest_mm != 0 &&
                    out.seen.nearest_mm < config_.stop_distance_m * 1000.0) {
             out.reason = reason::kObstacleAhead;
-        } else if (out.blank_share > 0.5) {
+        } else if (blind) {
             out.reason = reason::kFloorHidden;
         } else if (state_ == State::Moved) {
             out.reason = reason::kCameraMoved;
@@ -493,6 +572,69 @@ public:
 private:
     enum class State { Starting, Watching, Moved, Failed };
     enum class Calibration { NeedMore, Done, Failed };
+
+    // For every pixel looked at: how many frames since it last had a reading.
+    void note_readings(const std::uint16_t* depth) {
+        std::size_t cell = 0;
+        for (int v = 0; v < kDepthHeight; v += kDepthStep) {
+            const std::uint16_t* row = depth + static_cast<std::size_t>(v) * kDepthWidth;
+            for (int u = 0; u < kDepthWidth; u += kDepthStep, ++cell) {
+                if (row[u] != 0) {
+                    age_[cell] = 0;
+                } else if (age_[cell] != 255) {
+                    ++age_[cell];
+                }
+            }
+        }
+    }
+
+    // The image rows at which the floor is each tier's distance ahead, from
+    // the floor in use. A tier whose row leaves fewer than 8 rows below it
+    // (a camera pointing too high to see that floor) is left out; with no
+    // tier left the FloorShare rule is used.
+    void place_tiers() {
+        have_tiers_ = false;
+        for (std::size_t k = 0; k < config_.dark_tiers.size(); ++k) {
+            const double range = config_.dark_tiers[k].floor_range_m;
+            // On the centre line the floor is at height a z + c, seen at image
+            // row cy - f (a + c / z).
+            const double v = (kDepthHeight / 2 - 0.5) - kDepthFocalPx * (floor_.a + floor_.c / range);
+            const int row = static_cast<int>(std::ceil(v / kDepthStep));
+            tier_row_[k] = (range > 0.0 && row >= 0 && row <= kRows - 8) ? row : -1;
+            have_tiers_ = have_tiers_ || tier_row_[k] >= 0;
+        }
+    }
+
+    void measure_dark_stretch(WatcherOutput& out) {
+        const int window = std::clamp(config_.seen_window_frames, 1, 255);
+        // Per column: the top row of the dark run that starts at the bottom edge.
+        for (int c = 0; c < kCols; ++c) {
+            int r = kRows;
+            while (r > 0 && age_[static_cast<std::size_t>(r - 1) * kCols + c] >= window) --r;
+            dark_top_[c] = r;
+        }
+        for (std::size_t k = 0; k < config_.dark_tiers.size(); ++k) {
+            if (tier_row_[k] < 0 || config_.dark_tiers[k].columns <= 0) continue;
+            int widest = 0;
+            for (int c = 0; c < kCols;) {
+                if (dark_top_[c] > tier_row_[k]) {
+                    ++c;
+                    continue;
+                }
+                const int first = c;
+                while (c < kCols && dark_top_[c] <= tier_row_[k]) ++c;
+                const bool at_edge = first == 0 || c == kCols;
+                widest = std::max(widest, (c - first) * (at_edge ? 2 : 1));
+            }
+            const double share =
+                static_cast<double>(widest) / static_cast<double>(config_.dark_tiers[k].columns);
+            if (share > out.dark_stretch) {
+                out.dark_stretch = share;
+                out.dark_columns = widest;
+                out.dark_range_m = config_.dark_tiers[k].floor_range_m;
+            }
+        }
+    }
 
     void begin_calibration() {
         cal_frames_ = 0;
@@ -603,6 +745,7 @@ private:
             return Calibration::Failed;
         }
         floor_ = mean;
+        place_tiers();
         patch_.swap(patch);
         patch_mm_.swap(patch_mm);
         problem_.clear();
@@ -630,6 +773,12 @@ private:
     double cal_height_min_ = 1e9;
     double cal_height_max_ = -1e9;
     const char* cal_reject_ = nullptr;
+    // DarkStretch.
+    std::vector<std::uint8_t> age_;   // frames since each looked-at pixel last had a reading
+    std::vector<int> dark_top_;
+    std::array<int, 7> tier_row_{};
+    bool have_tiers_ = false;
+
     std::vector<std::uint16_t> hits_;
     std::vector<double> mm_sum_;
 };
