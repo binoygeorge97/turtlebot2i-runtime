@@ -4,6 +4,8 @@
 // at (see shm_topic.hpp). One struct per topic:
 //
 //   /tb_base     BaseSample    drive program, once per control tick (50 Hz)
+//   /tb_base_log BaseSample    the same samples, the last kBaseHistory of them
+//                              kept (shm_history.hpp), for the drive recorder
 //   /tb_depth    DepthFrame    Astra watcher, every depth frame (30 Hz)
 //   /tb_colour   ColourFrame   Astra watcher, every colour frame (30 Hz)
 //
@@ -15,6 +17,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 
@@ -81,6 +84,9 @@ struct BaseSample {
     double motion_used_s = 0.0;        // of motion_budget_s
     double motion_budget_s = 0.0;
 };
+
+// How many samples /tb_base_log keeps: 20 seconds at 50 Hz, 180 kB.
+inline constexpr std::size_t kBaseHistory = 1024;
 
 // ---- /tb_depth and /tb_colour ----------------------------------------------------
 
