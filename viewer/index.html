@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TurtleBot 2i viewer</title>
+<link rel="stylesheet" href="style.css">
+<!-- three.js is served by the robot itself (viewer/vendor), so no internet is needed. -->
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.min.js" } }
+</script>
+</head>
+<body>
+<canvas id="scene"></canvas>
+
+<header class="bar">
+  <div class="brand">TurtleBot 2i <span>live viewer</span></div>
+  <div id="link" class="pill wait">Connecting…</div>
+  <div class="spacer"></div>
+  <div class="views">
+    <button id="view-follow" class="toggle" title="Keep the robot in the middle (F)">Follow</button>
+    <button id="view-top" title="Look straight down (T)">Top</button>
+    <button id="view-reset" title="Back to the starting view (R)">Reset</button>
+  </div>
+</header>
+
+<aside class="panel left">
+  <h2>Displays</h2>
+  <label><input type="checkbox" data-layer="robot" checked> Robot model</label>
+  <label><input type="checkbox" data-layer="map" checked> Global map</label>
+  <label><input type="checkbox" data-layer="walls" checked> Map walls in 3D</label>
+  <label><input type="checkbox" data-layer="path" checked> Driven path</label>
+  <label><input type="checkbox" data-layer="cloud" checked> Depth points</label>
+  <label><input type="checkbox" data-layer="cone" checked> Camera view</label>
+  <label><input type="checkbox" data-layer="strip" checked> Obstacle strip</label>
+  <label><input type="checkbox" data-layer="aim" checked> Target heading</label>
+  <label><input type="checkbox" data-layer="grid" checked> 1 m grid</label>
+  <h2 class="sub">Parts not fitted yet</h2>
+  <label><input type="checkbox" data-layer="jetson"> Jetson case</label>
+  <label><input type="checkbox" data-layer="arm"> Arm</label>
+  <div class="legend">
+    <div><i style="background:#ffb020"></i> in the robot's way</div>
+    <div><i style="background:#5f6b7a"></i> floor</div>
+    <div><i style="background:#58a6ff"></i> above the robot</div>
+  </div>
+  <p class="hint">Drag to orbit, right-drag to pan, wheel to zoom.</p>
+</aside>
+
+<aside class="panel right">
+  <section class="card">
+    <div class="card-head">
+      <h2>Camera</h2>
+      <div class="tabs">
+        <button id="tab-colour" class="on">Colour</button>
+        <button id="tab-depth">Depth</button>
+      </div>
+    </div>
+    <div class="picture">
+      <canvas id="picture" width="640" height="480"></canvas>
+      <div id="picture-note" class="note">Waiting for the camera…</div>
+    </div>
+    <div class="caption"><span id="picture-rate">–</span><span id="depth-scale" hidden>0.5 m <i></i> 6 m</span></div>
+  </section>
+
+  <section class="card">
+    <h2>Robot</h2>
+    <dl>
+      <dt>Battery</dt><dd><span id="battery">–</span><span class="meter"><i id="battery-bar"></i></span></dd>
+      <dt>Power</dt><dd id="charger">–</dd>
+      <dt>Speed</dt><dd id="speed">–</dd>
+      <dt>Turning</dt><dd id="turn">–</dd>
+      <dt>Position</dt><dd id="position">–</dd>
+      <dt>Heading</dt><dd id="heading">–</dd>
+      <dt>Driven</dt><dd id="distance">–</dd>
+      <dt>Doing</dt><dd id="doing">–</dd>
+    </dl>
+  </section>
+
+  <section class="card">
+    <h2>Safety</h2>
+    <dl>
+      <dt>Ahead</dt><dd id="watcher">–</dd>
+      <dt>Sides</dt><dd id="sides">–</dd>
+      <dt>Bumper</dt><dd class="dots" id="bumper"><i></i><i></i><i></i></dd>
+      <dt>Cliff</dt><dd class="dots" id="cliff"><i></i><i></i><i></i></dd>
+      <dt>Wheel drop</dt><dd class="dots" id="drop"><i></i><i></i></dd>
+      <dt>Faults</dt><dd id="faults">–</dd>
+    </dl>
+  </section>
+
+  <section class="card small">
+    <h2>Link</h2>
+    <dl>
+      <dt>Drive data</dt><dd id="age">–</dd>
+      <dt>Camera</dt><dd id="lens">–</dd>
+      <dt>Network</dt><dd id="network">–</dd>
+      <dt>Bridge load</dt><dd id="load">–</dd>
+    </dl>
+  </section>
+</aside>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -88,6 +88,7 @@
 #include "drivers/kobuki/packet_builder.hpp"
 #include "drivers/kobuki/protocol.hpp"
 #include "drivers/kobuki/serial_port.hpp"
+#include "telemetry/base_publisher.hpp"
 
 namespace {
 
@@ -586,6 +587,12 @@ int main(int argc, char** argv) {
     control::BaseState state{};
     control::DriveStatus status{};
 
+    // Lets other processes (the live viewer's bridge) watch: each packet's
+    // state is copied into shared memory. If that cannot be set up, or
+    // another program already publishes there, driving carries on without it.
+    telemetry::BasePublisher telemetry;
+    if (!telemetry.open()) std::printf("note: not publishing telemetry (shared memory /tb_base is not available)\n");
+
     std::printf("listening to the base for %.1f s...\n",
                 static_cast<double>(kListenNs) / core::kNsPerSec);
 
@@ -841,8 +848,8 @@ int main(int argc, char** argv) {
             // TELEMETRY HOOK: `state` (control::BaseState) and `status`
             // (control::DriveStatus) are complete for this packet here.
             // distance_m and heading_deg are never reset while the program runs.
-            (void)state;
-            (void)status;
+            // A copy into shared memory: no system call, no lock, no waiting.
+            telemetry.publish(state, status);
 
             if (sending && !log_path.empty() && log_rows.size() < kMaxLogRows) {
                 log_rows.push_back(

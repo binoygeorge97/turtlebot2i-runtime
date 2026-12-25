@@ -60,6 +60,19 @@ add_library(tb_control
   src/control/base_controller.cpp)
 target_link_libraries(tb_control PUBLIC tb_kobuki)
 
+# telemetry: shared-memory topics other processes can read, and what the
+# viewer bridge needs to serve them (JPEG encoder, web server)
+add_library(tb_telemetry
+  src/telemetry/jpeg_encoder.cpp
+  src/telemetry/web_server.cpp)
+target_link_libraries(tb_telemetry PUBLIC tb_control rt)
+
+# mapping: depth image -> scan -> occupancy grid (the global map)
+add_library(tb_mapping
+  src/mapping/depth_scan.cpp
+  src/mapping/occupancy_grid.cpp)
+target_link_libraries(tb_mapping PUBLIC tb_core)
+
 # ---------------------------------------------------------------------------
 # Programs
 # ---------------------------------------------------------------------------
@@ -86,11 +99,20 @@ target_link_libraries(kobuki_wheel_test PRIVATE tb_control)
 # The long-running drive program: keeps the base's connection open and
 # carries out short moves on request, with heading hold and accurate turns
 add_executable(kobuki_drive tools/kobuki_drive.cpp)
-target_link_libraries(kobuki_drive PRIVATE tb_control)
+target_link_libraries(kobuki_drive PRIVATE tb_control rt)   # rt: shared memory for telemetry
 
 # Sends one request to kobuki_drive and prints the answer. Links nothing
 # that can talk to the robot.
 add_executable(kobuki_drive_cmd tools/kobuki_drive_cmd.cpp)
+
+# The robot's side of the live viewer: reads the shared-memory topics, builds
+# the map and serves viewer/ to a browser. See docs/viewer.md
+add_executable(viewer_bridge tools/viewer_bridge.cpp)
+target_link_libraries(viewer_bridge PRIVATE tb_telemetry tb_mapping)
+
+# A pretend robot and camera publishing the same topics, for trying the viewer
+add_executable(telemetry_sim tools/telemetry_sim.cpp)
+target_link_libraries(telemetry_sim PRIVATE tb_telemetry)
 
 # Replays recorded depth frames through the obstacle watcher's decision.
 add_executable(watcher_replay tools/watcher_replay.cpp)
@@ -107,6 +129,8 @@ add_executable(unit_tests
   tests/test_control.cpp
   tests/test_drive.cpp
   tests/test_motion.cpp
-  tests/test_clearance.cpp)
-target_link_libraries(unit_tests PRIVATE tb_control)
+  tests/test_clearance.cpp
+  tests/test_telemetry.cpp
+  tests/test_mapping.cpp)
+target_link_libraries(unit_tests PRIVATE tb_control tb_telemetry tb_mapping)
 add_test(NAME unit_tests COMMAND unit_tests)

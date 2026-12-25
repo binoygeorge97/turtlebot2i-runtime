@@ -159,7 +159,7 @@ wlog() { grep -vE "^(CLEAR|BLOCKED|BLIND|MOVED|EMPTY|depth streaming|processor:)
 wlast() { sleep 1.1; echo "  watcher: $(tail -1 $W/guard.out)"; }  # it reports once a second
 
 watcher() {
-  g++ -std=c++17 -O2 -I$HERE/sim -I$SRC $HERE/astra_guard.cpp -o $W/astra_guard_sim || { echo "could not build the watcher"; return 1; }
+  g++ -std=c++17 -O2 -I$HERE/sim -I$SRC $HERE/astra_guard.cpp -o $W/astra_guard_sim -lrt || { echo "could not build the watcher"; return 1; }
   FLOORCAM="0.34 6.5"
 
   title "watcher a: clear floor; a box appears 70 cm ahead during the second move; then it is taken away"

@@ -18,6 +18,9 @@
 //      drive program's decision (kobuki_drive --side-min), not ours.
 //   3. On SIGUSR1: saves the latest colour and depth frames to the output
 //      directory, for a person (or Claude) to look at.
+//   4. Every frame: copies the depth and colour frames, the floor it found
+//      and its verdict into shared memory (telemetry/camera_publisher.hpp),
+//      where the live viewer's bridge reads them. Nothing waits on a reader.
 //
 // "Not clear" is sent when any of these holds:
 //   reason 1  something in the strip nearer than the stop distance
@@ -91,6 +94,7 @@
 
 #include "control/clearance_message.hpp"
 #include "perception/depth_clearance.hpp"
+#include "telemetry/camera_publisher.hpp"
 
 using namespace openni;
 using tb::control::ClearanceMessage;
@@ -193,6 +197,10 @@ int main(int argc, char** argv) {
         (void)::sendto(sock, &m, sizeof(m), 0, reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
     };
 
+    // For the live viewer. The watcher works the same without it.
+    tb::telemetry::CameraPublisher telemetry;
+    if (!telemetry.open()) std::printf("note: no telemetry for the live viewer (shared memory not available)\n");
+
     if (OpenNI::initialize() != STATUS_OK) {
         std::printf("initialize failed: %s\n", OpenNI::getExtendedError());
         return 1;
@@ -260,6 +268,7 @@ int main(int argc, char** argv) {
                     watcher.watched_pixels());
         // TELEMETRY HOOK (floor): watcher.floor() (a, b, c) is new here, at
         // start-up and again each time the floor is found again.
+        telemetry.set_floor(floor.a, floor.b, floor.c);
     };
 
     // Processor time: this thread's (the loop below) and the whole program's
@@ -309,6 +318,7 @@ int main(int argc, char** argv) {
                 const auto* d = static_cast<const std::uint8_t*>(frame.getData());
                 colour.assign(d, d + frame.getDataSize());
                 // TELEMETRY HOOK (colour): `colour` holds the new 640x480 RGB frame.
+                if (colour.size() == static_cast<std::size_t>(kW) * kH * 3) telemetry.publish_colour(colour.data(), kW, kH);
             }
             continue;
         }
@@ -320,6 +330,7 @@ int main(int argc, char** argv) {
         }
         std::memcpy(depth.data(), frame.getData(), depth.size() * 2);
         // TELEMETRY HOOK (depth): `depth` holds the new 640x480 frame, in mm.
+        telemetry.publish_depth(depth.data(), kW, kH, perception::kDepthFocalPx);
         last_depth_time = now;
         ++load_frames;
 
@@ -350,6 +361,7 @@ int main(int argc, char** argv) {
         const perception::WatcherOutput out = watcher.add_frame(depth.data());
         last = out;
         // TELEMETRY HOOK (decision): `out` is what is sent for this frame.
+        telemetry.set_watcher(out.clear, out.reason, out.seen.nearest_mm, out.seen.left_mm, out.seen.right_mm);
         send_status(out.clear, out.reason, out.seen.nearest_mm, out.seen.left_mm, out.seen.right_mm);
 
         switch (out.event) {
