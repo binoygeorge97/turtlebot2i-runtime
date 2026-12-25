@@ -1,34 +1,59 @@
 #!/bin/bash
-# Look, one short move, stop. Every move goes through kobuki_wheel_test with
-# all its stops, the obstacle watcher (forward moves) and the stop file.
+# Drive the robot in short moves. One drive program (kobuki_drive) runs for
+# the whole session and keeps the base's connection open; this script starts
+# it, asks it for moves, and stops it. Every move still goes through all its
+# stops, the obstacle watcher (forward moves) and the stop file.
 #
-#   drive.sh start            start the obstacle watcher, reset the motion budget
+#   drive.sh start            start the obstacle watcher and the drive program
 #   drive.sh look             save and convert a picture from the watcher
-#   drive.sh fwd CM           forward, at most 20 cm
+#   drive.sh fwd CM           forward, at most 20 cm; returns when the move has ended
+#   drive.sh go CM            the same, but returns at once: send the next "go" or
+#                             "fwd" before it ends and the robot keeps rolling
 #   drive.sh left DEG         turn left, at most 30 degrees
 #   drive.sh right DEG        turn right, at most 30 degrees
-#   drive.sh status           watcher state, budget used, stop file
-#   drive.sh end              stop the watcher
-#   drive.sh release          ONLY on the operator's word: remove the stop file and arm
+#   drive.sh stop             end the current move now
+#   drive.sh status           watcher state, drive program state, lock
+#   drive.sh end              stop the drive program and the watcher
+#   drive.sh release          ONLY on the operator's word: remove the stop file, arm,
+#                             and clear a safety stop
 #   drive.sh lock             lock again
 #
-# Moves need two things: the stop file absent, and the "armed" marker present.
-# Both live in /tmp, so after a reboot there is no marker and the robot is
-# locked. A press of the stop key creates the stop file and that also drops
-# the marker.
+# Moves need three things: the stop file absent, the "armed" marker present,
+# and no safety stop waiting to be cleared. The first two live in /tmp, so
+# after a reboot there is no marker and the robot is locked. A press of the
+# stop key creates the stop file, and that also drops the marker. Anything
+# that stops a move part-way (bumper, cliff, a lifted wheel, a stalled wheel,
+# the stop key) keeps the robot locked until "release".
 #
-# WHERE=up makes it a wheels-up test (default is the floor).
+# WHERE=up drive.sh start   makes it a wheels-up session (default is the floor).
+# The watcher and the drive program are both told, so "end" the session
+# before putting the robot down or picking it up, and "start" again.
+#
+# The watcher only starts if it finds the floor where it has to be for the
+# camera's mounting, within 5 cm and 4 degrees (looser on a prop). If the
+# camera is re-mounted, measure it and change these two, or give them for one
+# session: CAM_TILT=12 drive.sh start
+CAM_HEIGHT=${CAM_HEIGHT:-0.34}   # metres from the floor to the Astra's lens
+CAM_TILT=${CAM_TILT:-4.4}        # degrees the Astra points below level (re-set 2026-12-24)
+# How the watcher decides it cannot see the floor: floor-share (the rule so
+# far; stops on the lab's dark carpet with nothing there) or dark-stretch
+# (see astra_guard.cpp). Change it only once the operator has agreed.
+BLIND_RULE=${BLIND_RULE:-floor-share}
 B=~/turtlebot2i-runtime-wip/build
 G=~/orbbec-openni/guard
 D=~/tools/drive
 STOP=/tmp/tb_stop
 ARMED=/tmp/tb_armed
 [ -e $STOP ] && rm -f $ARMED
-PORT=47800
+PORT=47800       # the watcher tells the drive program here
+CMD_PORT=47801   # and the drive program takes requests here
 BUDGET_S=60
 mkdir -p $D
 watcher_pid() { pgrep -x astra_guard; }
-used() { cat $D/used_s 2>/dev/null || echo 0; }
+# -o: the oldest one. The stop guard is a child with the same name, and a
+# pipe through head would always succeed, running or not.
+drive_pid() { pgrep -o -x kobuki_drive; }
+ask() { $B/kobuki_drive_cmd --port $CMD_PORT "$@"; }
 look() {
   local p; p=$(watcher_pid) || { echo "watcher is not running"; return 1; }
   rm -f $G/guard_status.txt
@@ -41,52 +66,55 @@ case "$1" in
   start)
     if watcher_pid >/dev/null; then echo "watcher already running"; else
       cd $G || exit 1
-      setsid nohup ./astra_guard --out $G --port $PORT > $D/guard.log 2>&1 < /dev/null &
+      # On a prop the floor is further from the camera than it can be on the floor.
+      PROPPED=; [ "$WHERE" = up ] && PROPPED=--propped
+      setsid nohup ./astra_guard --out $G --port $PORT --camera-height $CAM_HEIGHT --camera-tilt-down $CAM_TILT --blind-rule $BLIND_RULE $PROPPED > $D/guard.log 2>&1 < /dev/null &
       sleep 5
     fi
-    grep -E "floor found|watching|CANNOT" $D/guard.log; tail -1 $D/guard.log
+    grep -E -A2 "floor found|watching|CANNOT" $D/guard.log | head -8; tail -1 $D/guard.log
     watcher_pid >/dev/null || { echo "WATCHER DID NOT START"; exit 1; }
-    echo 0 > $D/used_s; : > $D/moves.log
+    if drive_pid >/dev/null; then echo "drive program already running"; else
+      PLACE="--on-floor"; [ "$WHERE" = up ] && PLACE="--wheels-off-floor"
+      rm -f $D/drive.csv
+      setsid nohup $B/kobuki_drive --port /dev/ttyUSB0 $PLACE --clear-port $PORT --cmd-port $CMD_PORT \
+          --stop-file $STOP --armed-file $ARMED --budget-s $BUDGET_S --speed 0.05 \
+          --log $D/drive.csv > $D/drive.log 2>&1 < /dev/null &
+      sleep 2.5   # half a second of listening, then time at rest to measure the gyro
+    fi
+    cat $D/drive.log
+    drive_pid >/dev/null || { echo "DRIVE PROGRAM DID NOT START"; exit 1; }
+    ask status
     ;;
   look) look ;;
   status)
     watcher_pid >/dev/null && tail -1 $D/guard.log || echo "watcher is not running"
-    echo "motion used: $(used) of $BUDGET_S s; stop file: $([ -e $STOP ] && echo PRESENT || echo absent); $([ -e $ARMED ] && echo ARMED || echo LOCKED)"
+    ask status
+    echo "stop file: $([ -e $STOP ] && echo PRESENT || echo absent); $([ -e $ARMED ] && echo ARMED || echo LOCKED)"
     ;;
+  stop) ask stop ;;
   end)
+    ask quit; sleep 0.5; tail -1 $D/drive.log
     p=$(watcher_pid) && kill -INT $p && echo "watcher stopped" || echo "watcher was not running"
-    echo "motion used: $(used) s"; cat $D/moves.log 2>/dev/null
     ;;
-  release) rm -f $STOP; touch $ARMED; echo "released and armed" ;;
+  release) rm -f $STOP; touch $ARMED; echo "released and armed"; drive_pid >/dev/null && ask clear ;;
   lock) rm -f $ARMED; touch $STOP; echo "locked" ;;
-  fwd|left|right)
-    [ -e $ARMED ] || { echo "NOT MOVING: locked (stop pressed, or not released since boot)"; exit 5; }
+  fwd|go|left|right)
     AMOUNT=$2
     case "$AMOUNT" in ''|*[!0-9]*) echo "give a whole number"; exit 2;; esac
-    if [ "$1" = fwd ]; then
+    if [ "$1" = fwd ] || [ "$1" = go ]; then
       [ "$AMOUNT" -ge 1 ] && [ "$AMOUNT" -le 20 ] || { echo "forward is 1..20 cm"; exit 2; }
-      MOVE="--distance $(echo "scale=3; $AMOUNT/100" | bc) --clear-port $PORT"
-      watcher_pid >/dev/null || { echo "NOT MOVING: the obstacle watcher is not running"; exit 3; }
+      WAIT=; [ "$1" = go ] && WAIT=--no-wait
+      ask $WAIT fwd "$(echo "scale=3; $AMOUNT/100" | bc)"
     else
       [ "$AMOUNT" -ge 1 ] && [ "$AMOUNT" -le 30 ] || { echo "turns are 1..30 degrees"; exit 2; }
-      MOVE="--spin --angle $AMOUNT"; [ "$1" = right ] && MOVE="$MOVE --reverse"
+      SIGN=; [ "$1" = right ] && SIGN=-
+      ask turn "$SIGN$AMOUNT"
     fi
-    U=$(used)
-    [ "$(echo "$U >= $BUDGET_S" | bc)" = 1 ] && { echo "NOT MOVING: the $BUDGET_S s motion budget is used up ($U s)"; exit 4; }
-    PLACE="--on-floor"; [ "$WHERE" = up ] && PLACE="--wheels-off-floor"
-    N=$(( $(wc -l < $D/moves.log) + 1 ))
-    $B/kobuki_wheel_test --port /dev/ttyUSB0 $PLACE --closed-loop --speed 0.05 --seconds 5 \
-        $MOVE --stop-file $STOP --log $D/move_$N.csv 2>&1 | grep -vE "^listening|^base is talking|^peak PWM|^wrote"
-    RC=${PIPESTATUS[0]}
-    # Motion time: last log row, minus the 0.5 s of standing still at the end.
-    T=$(tail -1 $D/move_$N.csv 2>/dev/null | cut -d, -f1)
-    case "$T" in ''|t_s) T=0.5;; esac
-    U=$(echo "$U + $T - 0.5" | bc)
-    echo "$U" > $D/used_s
-    echo "$N $1 $AMOUNT rc=$RC used=$U" >> $D/moves.log
+    RC=$?
+    [ $RC = 3 ] && echo "NOT MOVING: the drive program is not running (drive.sh start)"
     [ -e $STOP ] && rm -f $ARMED
-    echo "rc=$RC; motion used so far: $U of $BUDGET_S s"
-    [ "$1" = fwd ] && tail -1 $D/guard.log
+    [ "$1" = fwd ] && watcher_pid >/dev/null && tail -1 $D/guard.log
+    exit $RC
     ;;
-  *) sed -n '2,13p' "$0"; exit 2;;
+  *) sed -n '2,35p' "$0"; exit 2;;
 esac

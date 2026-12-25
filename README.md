@@ -35,7 +35,19 @@ src/
 ├── control/               Deciding what the base should do
 │   ├── messages.hpp         MotionCommand and BaseState, shared between threads
 │   ├── safety_supervisor.*  latches bumper/cliff/wheel-drop/over-current faults
+│   ├── odometry.*           wheel speeds from the encoders, heading from the gyro
+│   ├── speed_corrector.*    makes one wheel reach the speed asked for
+│   ├── drive_corrector.*    the two above for both wheels
+│   ├── motion_executor.*    "forward 20 cm", "turn 10 degrees": heading hold,
+│   │                        closed-loop turns, knows when a move has ended
+│   ├── clearance_message.hpp  what an obstacle watcher tells the drive program
 │   └── base_controller.*    one control tick: safety, limits, ramps, output
+│
+├── perception/            What the cameras say about the room
+│   └── depth_clearance.hpp  depth image -> floor, nearest thing ahead, room
+│                            on each side (no camera SDK; drawn-scene tests)
+│
+├── sim/base_model.hpp     a pretend Kobuki with the real one's faults
 │
 └── app/                   Wiring it together into a program
     ├── shared_state.hpp     the ONLY data threads share
@@ -44,6 +56,13 @@ src/
     └── main.cpp             start-up order, shutdown, latency report
 
 tools/fake_kobuki.cpp      a simulated Kobuki on a pseudo terminal
+tools/kobuki_drive.cpp     the long-running drive program (moves on request)
+tools/kobuki_drive_cmd.cpp sends it one request and prints the answer
+tools/watcher_replay.cpp   runs the obstacle watcher's decision over recorded depth
+tools/kobuki_wheel_test.cpp  one timed wheel run, for first tests and measuring
+tools/kobuki_monitor.cpp   listen-only check of the base
+extras/astra_drive/        Astra obstacle watcher and drive script (needs
+                           Orbbec's SDK; not built by CMake)
 tests/                     unit tests (no external test library needed)
 docs/architecture.md       threads, buffers, safety rules, roadmap
 ```
@@ -172,6 +191,65 @@ offset. `fake_kobuki` uses the same model; `--ideal` gives the old perfect
 robot, and `--jam-at`, `--freeze-encoders-at`, `--no-gyro` and `--shortfall`
 exercise the failure paths. In simulation a 0.05 m/s, 4 s run covers 0.083 m
 uncorrected and 0.168 m corrected, against a target of 0.175 m.
+
+## Driving in moves: `kobuki_drive`
+
+`kobuki_wheel_test` does one timed run and exits. Driving a path that way
+meant one program run per step, and the first floor drive (9 steps, 5 turns,
+1.8 m) showed what that costs: the base chirped at every connect and
+disconnect, each step waited 1.5 s for the gyro, each straight crept
+0.4-1.2 degrees left, a 10 degree turn gave about 9, and turns under about
+8 degrees did nothing at all.
+
+`kobuki_drive` opens the base once and stays connected. Moves are asked for
+with `kobuki_drive_cmd`:
+
+```bash
+./build/kobuki_drive --port /dev/ttyUSB0 --on-floor --clear-port 47800 \
+    --stop-file /tmp/tb_stop --armed-file /tmp/tb_armed &
+./build/kobuki_drive_cmd fwd 0.20      # forward 20 cm
+./build/kobuki_drive_cmd turn -10      # 10 degrees right
+./build/kobuki_drive_cmd status
+./build/kobuki_drive_cmd quit
+```
+
+What is different (`src/control/motion_executor.hpp`):
+
+- **One heading for the whole session.** A turn adds its angle to a heading
+  setpoint; a straight steers to hold the setpoint, using the gyro. What one
+  move leaves over, the next takes out, so errors do not add up.
+- **Turns are closed on the angle**, not on a timer, and never plan slower
+  than a speed the wheels can hold, so a 2 degree turn turns. The gyro sees
+  what the encoders cannot (tyre scrub, unequal wheels).
+- **It stops early by as much as the wheels coast**, and learns how much
+  from each move.
+- **Steps can run together.** `fwd` sent while a forward move is running
+  moves the finish line instead of queueing, so a string of steps is one
+  continuous drive. There is never more than 0.30 m committed ahead.
+- With no raw gyro in the stream, or with the wheels off the floor, it uses
+  the encoders and says so (`by=encoders`).
+
+Every stop of the wheel test is kept (see the top of
+`tools/kobuki_drive.cpp`), including the guard process that stops the wheels
+if the program is killed. A stop during a move now also latches until
+`kobuki_drive_cmd clear`. Forward moves obey the obstacle watcher, and stop
+if it reports something nearer than `--side-min` (0.30 m) to the centreline
+on either side.
+
+In simulation (`extras/astra_drive/drive_sim.sh`, robot model set up with the
+floor's faults: 46 mm/s shortfall, right wheel 2% long, 10% turn scrub) the
+floor drive's path of 9 steps and 5 turns ends within 2 cm and 0.4 degrees of
+where it was asked to. The old tool on the same simulated robot ends 28 cm
+and 15 degrees off (on the real floor it was about 6 degrees). Turns of 2 to
+90 degrees end within a degree, and four 20 cm steps sent in a row run as one
+0.8 m drive that never drops below 49 mm/s.
+
+On the real robot (first session, 2026-12-24, 2.4 m on the floor with no stop
+triggered): 60 cm rolls measured 0.597 to 0.600 m and held heading within
+0.21 degrees by the gyro while the encoders alone drifted up to 3.2; 30
+degree turns gave 29.8 and 29.5; 5 degree turns gave 4.4 and 4.6. What that
+session found wrong was in the obstacle watcher and the drive script, see
+`extras/astra_drive/README.md`.
 
 ## Run on the robot
 

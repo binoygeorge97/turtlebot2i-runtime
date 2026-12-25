@@ -87,7 +87,12 @@ void GyroHeading::update(const kobuki::Feedback& fb, double dt_s, bool at_rest) 
                 double spread = 0.0;
                 for (double v : window_) spread = std::max(spread, std::abs(v - mean));
                 if (spread <= kMaxSpreadDegS) {
-                    bias_ = calibrated_ ? bias_ + kBlend * (mean - bias_) : mean;
+                    // A plain average of the first few windows, then a slow
+                    // blend: the first windows after power-up count fully,
+                    // later ones follow the offset as it wanders.
+                    ++windows_used_;
+                    const double weight = std::max(kBlend, 1.0 / static_cast<double>(windows_used_));
+                    bias_ += weight * (mean - bias_);
                     calibrated_ = true;
                 }
                 window_count_ = 0;
