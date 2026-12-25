@@ -105,7 +105,9 @@ Options:
 
 The link is one-way. The bridge ignores everything a browser sends, so
 nothing on the network can drive the robot through it. Anyone on the same
-network can watch, though: there is no password.
+network can watch, though: there is no password. Driving from the keyboard
+goes through a separate program with its own page and its own guard
+(docs/teleop.md); the viewer shows "steered by hand" while it is in use.
 
 ## How the map is made
 

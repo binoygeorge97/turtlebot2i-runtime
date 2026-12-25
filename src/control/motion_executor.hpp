@@ -94,7 +94,10 @@ struct MotionOutput {
     double w_rad_s = 0.0;
 };
 
-enum class MoveKind : std::uint8_t { None, Forward, Turn };
+// Manual is not a move of this class: it is the drive program saying that a
+// person is steering (control/manual_drive.hpp). It is listed here so that
+// one number says what the robot is doing, in status lines and recordings.
+enum class MoveKind : std::uint8_t { None, Forward, Turn, Manual };
 enum class MovePhase : std::uint8_t { Idle, Running, Settling };
 enum class MoveEnd : std::uint8_t {
     Reached,   // came to rest at the target
@@ -132,6 +135,11 @@ public:
 
     // Stop planning now. The caller is expected to be sending zero already.
     void abort() noexcept;
+
+    // The robot has been driven by something else (steered by hand): the
+    // heading setpoint no longer means anything. Take it from where the
+    // robot points when it is next at rest, or when the next move starts.
+    void reanchor() noexcept { reanchor_at_rest_ = true; }
 
     // Once per packet, whether a move is running or not.
     MotionOutput update(const MotionInput& input) noexcept;

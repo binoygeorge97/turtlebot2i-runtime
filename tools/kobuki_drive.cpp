@@ -22,12 +22,29 @@
 //   fwd METRES     forward, up to 0.30 m. While a forward move is running it
 //                  adds to it instead, so the robot does not stop in between.
 //   turn DEGREES   on the spot, + is left, up to 90 degrees either way
+//   vel V W        steer by hand: forward V m/s and turn W degrees/s (+ is
+//                  left) until told otherwise. Good for 300 ms only, so it
+//                  has to be repeated (tools/teleop_server.cpp does, while a
+//                  key is held). "vel 0 0" slows to a stop. See below.
 //   stop           end the current move now
 //   status         one line about everything
 //   clear          allow moves again after a safety stop (the operator's call)
 //   quit           stop and exit
 //
 // One more move can wait in line behind the running one.
+//
+// Steering by hand (control/manual_drive.hpp) is a second way to drive beside
+// the moves. One at a time: "vel" is refused while a move runs or waits, and
+// moves are refused while a person steers. Every stop listed below applies to
+// it unchanged. On top of that:
+//   * it stops at once when no "vel" has arrived for 300 ms;
+//   * any forward speed needs the obstacle watcher's "clear", like a forward
+//     move. Turning on the spot does not, like a turn;
+//   * there is no reverse;
+//   * each wheel stays within --speed, and changes speed gradually.
+// What is published and recorded as the commanded speed while steering by
+// hand is the person's command after those limits, not the small heading
+// correction added on straights. --log has both.
 //
 // Limits that cannot be changed from the command line:
 //   speed     at most 0.10 m/s at the wheel, on the wire too  (kMaxSpeed)
@@ -59,7 +76,7 @@
 // guard process is started before the first motion command; if this program
 // dies for any reason, even kill -9, the guard sends the stop itself.
 //
-// --log FILE appends one CSV row per packet while a move is running.
+// --log FILE appends one CSV row per packet while the robot is being driven.
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -81,6 +98,7 @@
 #include "control/clearance_message.hpp"
 #include "control/drive_corrector.hpp"
 #include "control/drive_status.hpp"
+#include "control/manual_drive.hpp"
 #include "control/messages.hpp"
 #include "control/motion_executor.hpp"
 #include "core/clock.hpp"
@@ -103,6 +121,8 @@ constexpr core::TimeNs kListenNs = 500 * core::kNsPerMs;
 constexpr core::TimeNs kLinkTimeoutNs = 100 * core::kNsPerMs;
 constexpr core::TimeNs kSettleNs = 500 * core::kNsPerMs;
 constexpr core::TimeNs kClearanceTimeoutNs = 300 * core::kNsPerMs;
+constexpr double kManualTimeoutS = 0.30;   // a "vel" request is good for this long
+constexpr double kMaxTurnRateDegS = 90.0;  // more than any wheel limit allows; catches nonsense
 constexpr double kDegPerRad = 180.0 / 3.14159265358979323846;
 
 // ---- The obstacle watcher's latest word --------------------------------------
@@ -238,7 +258,13 @@ private:
 };
 
 const char* kind_name(control::MoveKind k) {
-    return k == control::MoveKind::Forward ? "fwd" : k == control::MoveKind::Turn ? "turn" : "none";
+    switch (k) {
+        case control::MoveKind::Forward: return "fwd";
+        case control::MoveKind::Turn: return "turn";
+        case control::MoveKind::Manual: return "manual";
+        case control::MoveKind::None: break;
+    }
+    return "none";
 }
 const char* source_name(control::HeadingSource s) {
     return s == control::HeadingSource::Gyro ? "gyro" : "encoders";
@@ -258,7 +284,7 @@ std::string format(const char* fmt, ...) {
 struct LogRow {
     double t_s;
     std::uint32_t move_id;
-    char kind;  // 'f' or 't'
+    char kind;  // 'f' forward, 't' turn, 'm' steered by hand
     std::uint16_t base_ms;
     std::int16_t cmd_speed_mm_s;
     std::int16_t cmd_radius_mm;
@@ -276,8 +302,14 @@ struct LogRow {
     std::uint16_t nearest_mm;
     std::uint16_t left_room_mm;
     std::uint16_t right_room_mm;
+    float v_asked_mm_s;    // steered by hand: the person's command; else the same as the target
+    float w_asked_deg_s;
 };
-constexpr std::size_t kMaxLogRows = 4096;  // 80 s; written out whenever a move ends
+// Rows are kept in memory and written out whenever the robot comes to rest,
+// so the file is never touched in the middle of a drive. A move is short; a
+// person steering can use the whole motion budget in one go.
+constexpr std::size_t kLogRowsPerSecond = 50;
+constexpr std::size_t kLogRowsSpare = 1024;
 
 [[noreturn]] void usage(const char* argv0) {
     std::fprintf(stderr,
@@ -383,6 +415,25 @@ int main(int argc, char** argv) {
     control::MotionExecutor motion(motion_config);
     control::DriveCorrector drive;
 
+    // Steering by hand: same wheel speed limit and speed-up as the moves.
+    control::ManualConfig manual_config;
+    manual_config.wheel_limit_m_s = speed;
+    manual_config.accel_m_s2 = motion_config.accel_m_s2;
+    manual_config.creep_m_s = motion_config.creep_m_s;
+    manual_config.request_timeout_s = kManualTimeoutS;
+    manual_config.heading_kp = motion_config.heading_kp;
+    manual_config.heading_authority = motion_config.heading_authority;
+    control::ManualDrive manual(manual_config);
+    control::ManualOutput manual_out{};
+    sockaddr_in manual_from{};            // who is steering: told when it is stopped
+    double manual_start_distance = 0.0;
+    double manual_start_heading = 0.0;
+    // After "stop", a key that is still held down must not start the robot
+    // again 50 ms later: nothing but zero is accepted until a zero has come,
+    // or the requests have stopped for a while (nobody is holding a key).
+    bool stop_holds = false;
+    core::TimeNs last_motion_request = 0;
+
     kobuki::FrameParser parser;
     std::array<std::uint8_t, 256> rx{};
     kobuki::Feedback last{};
@@ -408,7 +459,9 @@ int main(int argc, char** argv) {
     int exit_code = 0;
 
     std::vector<LogRow> log_rows;
-    if (!log_path.empty()) log_rows.reserve(kMaxLogRows);
+    const std::size_t max_log_rows =
+        static_cast<std::size_t>(budget_s) * kLogRowsPerSecond + kLogRowsSpare;
+    if (!log_path.empty()) log_rows.reserve(max_log_rows);
     bool log_header_needed = !log_path.empty() && !file_exists(log_path);
 
     constexpr std::uint8_t both_wheels = kobuki::wheel_drop::kLeft | kobuki::wheel_drop::kRight;
@@ -489,11 +542,13 @@ int main(int argc, char** argv) {
                 std::fprintf(f, "t_s,move,kind,base_ms,cmd_speed_mm_s,cmd_radius_mm,left_encoder,"
                                 "right_encoder,left_pwm,right_pwm,v_target_mm_s,w_target_deg_s,"
                                 "left_mm_s,right_mm_s,gyro_heading_deg,encoder_heading_deg,"
-                                "heading_error_deg,nearest_mm,left_room_mm,right_room_mm\n");
+                                "heading_error_deg,nearest_mm,left_room_mm,right_room_mm,"
+                                "v_asked_mm_s,w_asked_deg_s\n");
                 log_header_needed = false;
             }
             for (const LogRow& r : log_rows) {
-                std::fprintf(f, "%.3f,%u,%c,%u,%d,%d,%u,%u,%d,%d,%.1f,%.2f,%.1f,%.1f,%.2f,%.2f,%.2f,%u,%u,%u\n",
+                std::fprintf(f, "%.3f,%u,%c,%u,%d,%d,%u,%u,%d,%d,%.1f,%.2f,%.1f,%.1f,%.2f,%.2f,%.2f,%u,%u,%u,"
+                                "%.1f,%.2f\n",
                              r.t_s, r.move_id, r.kind, r.base_ms, r.cmd_speed_mm_s, r.cmd_radius_mm,
                              r.left_encoder, r.right_encoder, r.left_pwm, r.right_pwm,
                              static_cast<double>(r.v_target_mm_s),
@@ -502,7 +557,8 @@ int main(int argc, char** argv) {
                              static_cast<double>(r.gyro_heading_deg),
                              static_cast<double>(r.encoder_heading_deg),
                              static_cast<double>(r.heading_error_deg), r.nearest_mm, r.left_room_mm,
-                             r.right_room_mm);
+                             r.right_room_mm, static_cast<double>(r.v_asked_mm_s),
+                             static_cast<double>(r.w_asked_deg_s));
             }
             std::fclose(f);
         }
@@ -540,6 +596,7 @@ int main(int argc, char** argv) {
     // whoever asked.
     auto try_start = [&](const Request& request, core::TimeNs now, bool from_queue) -> std::string {
         const bool forward = request.kind == control::MoveKind::Forward;
+        if (manual.active()) return "refused busy (the robot is being steered by hand)";
         if (!fault.empty()) return "refused locked after a safety stop (" + fault + "); needs a clear";
         if (const char* block = block_reason(now)) return std::string("refused ") + block;
         if (motion_used_s >= budget_s) {
@@ -582,6 +639,99 @@ int main(int argc, char** argv) {
         }
         return forward ? format("refused there is already %.2f m to go, the most allowed", kMaxStepM)
                        : std::string("refused bad amount");
+    };
+
+    // ---- Steering by hand ----
+
+    auto manual_summary = [&]() {
+        return format("%.1f s, %.3f m, turned %+.1f deg", manual.seconds(),
+                      drive.wheels().distance_m() - manual_start_distance,
+                      drive.gyro().heading_deg() - manual_start_heading);
+    };
+
+    // After any end of hand steering: the moves' heading setpoint is stale.
+    auto manual_ended = [&](core::TimeNs now, core::TimeNs settle_ns) {
+        manual_out = {};
+        want = {};
+        zero_until = now + settle_ns;
+        active_kind = control::MoveKind::None;
+        motion.reanchor();
+    };
+
+    // Stop hand steering now. `latch` keeps the robot from moving again
+    // until a clear.
+    auto stop_manual = [&](const std::string& why, bool latch, core::TimeNs now) {
+        manual.stop();
+        const std::string summary = manual_summary();
+        send(port, {});
+        last_cmd = {};
+        if (latch && fault.empty()) {
+            fault = why;
+            fault_bits = active_fault_bits();
+        }
+        const std::string text = format("stopped %u manual %s reason=%s%s", move_id, summary.c_str(),
+                                        why.c_str(), latch ? " -- locked until cleared" : "");
+        std::printf("%s\n", text.c_str());
+        commands.reply(manual_from, text);
+        manual_ended(now, kSettleNs);
+    };
+
+    // A "vel" request. Returns the answer for whoever asked.
+    auto try_manual = [&](double v, double w_deg_s, const sockaddr_in& from,
+                          core::TimeNs now) -> std::string {
+        const bool zero = v == 0.0 && w_deg_s == 0.0;
+        if (zero) {
+            // Always allowed: it can only slow the robot down.
+            if (manual.active()) (void)manual.request(0.0, 0.0);
+            stop_holds = false;
+            return "ok vel 0.000 +0.0";
+        }
+        const bool key_still_held =
+            now - last_motion_request <= static_cast<core::TimeNs>(kManualTimeoutS * core::kNsPerSec);
+        last_motion_request = now;
+        if (stop_holds && key_still_held) {
+            return "refused stop was asked for: let go of the keys, then press again";
+        }
+        stop_holds = false;
+        // A refusal while a person is steering must not leave the request
+        // before it running: the answer says "not moving", so make it so.
+        const auto refuse = [&](const std::string& why, bool latch) {
+            if (manual.active()) stop_manual(why, latch, now);
+            return "refused " + why;
+        };
+        if (v < 0.0) return refuse("there is no reverse: nothing looks backwards", false);
+        if (std::abs(w_deg_s) > kMaxTurnRateDegS || v > 2.0 * kMaxSpeed) {
+            return refuse("that is not a speed this robot drives at", false);
+        }
+        if (motion.busy() || have_pending) return "refused busy (a move is running or waiting)";
+        if (!fault.empty()) return "refused locked after a safety stop (" + fault + "); needs a clear";
+        if (const char* block = block_reason(now)) return refuse(block, true);
+        if (motion_used_s >= budget_s) {
+            return refuse(format("the %.0f s motion budget is used up", budget_s), false);
+        }
+        if (v > 0.0) {
+            if (const std::string why = watcher_reason(now); !why.empty()) return refuse(why, false);
+        }
+        if (!ready || tick_count == 0) return "refused not ready yet";
+
+        const bool was_active = manual.active();
+        const auto result = manual.request(v, w_deg_s / kDegPerRad);
+        if (result == control::ManualDrive::Request::BadNumber ||
+            result == control::ManualDrive::Request::NoReverse) {
+            return refuse("bad speed", false);
+        }
+        manual_from = from;
+        if (!was_active) {
+            drive.reset();
+            ++move_id;
+            active_kind = control::MoveKind::Manual;
+            manual_start_distance = drive.wheels().distance_m();
+            manual_start_heading = drive.gyro().heading_deg();
+            std::printf("move %u: steered by hand\n", move_id);
+        }
+        return format("ok vel %.3f %+.1f%s", manual.requested_v_m_s(),
+                      manual.requested_w_rad_s() * kDegPerRad,
+                      result == control::ManualDrive::Request::Limited ? " limited" : "");
     };
 
     control::BaseState state{};
@@ -664,6 +814,18 @@ int main(int argc, char** argv) {
             } else if (motion_used_s >= budget_s) {
                 stop_move(format("the %.0f s motion budget is used up", budget_s), false, now);
             }
+        } else if (manual.active()) {
+            if (const char* block = block_reason(now)) {
+                stop_manual(block, true, now);
+            } else if (drive.stalled()) {
+                stop_manual("a wheel is not turning (stalled, or its encoder stopped counting)", true, now);
+            } else if (drive.overspeed()) {
+                stop_manual("a wheel is running faster than asked", true, now);
+            } else if (manual.going_forward() && !watcher_reason(now).empty()) {
+                stop_manual(watcher_reason(now), false, now);
+            } else if (motion_used_s >= budget_s) {
+                stop_manual(format("the %.0f s motion budget is used up", budget_s), false, now);
+            }
         }
 
         // ---- Commands ----
@@ -673,9 +835,12 @@ int main(int argc, char** argv) {
         while (commands.receive(text, from)) {
             char word[16] = {};
             double amount = 0.0;
-            const int fields = std::sscanf(text.c_str(), "%15s %lf", word, &amount);
+            double second = 0.0;
+            const int fields = std::sscanf(text.c_str(), "%15s %lf %lf", word, &amount, &second);
             const std::string w = word;
-            if ((w == "fwd" || w == "turn") && fields == 2 && std::isfinite(amount)) {
+            if (w == "vel" && fields == 3 && std::isfinite(amount) && std::isfinite(second)) {
+                commands.reply(from, try_manual(amount, second, from, now));
+            } else if ((w == "fwd" || w == "turn") && fields == 2 && std::isfinite(amount)) {
                 Request request;
                 request.kind = (w == "fwd") ? control::MoveKind::Forward : control::MoveKind::Turn;
                 request.amount = amount;
@@ -683,6 +848,8 @@ int main(int argc, char** argv) {
                 commands.reply(from, try_start(request, now, false));
             } else if (w == "stop" && fields == 1) {
                 if (motion.busy()) stop_move("stop asked for", false, now);
+                if (manual.active()) stop_manual("stop asked for", false, now);
+                stop_holds = true;
                 commands.reply(from, "ok stopped");
             } else if (w == "clear" && fields == 1) {
                 if (const char* block = block_reason(now)) {
@@ -701,7 +868,8 @@ int main(int argc, char** argv) {
                     format("status state=%s to_go=%.3f fault=[%s] blocked=[%s] heading_by=%s "
                            "heading_error=%+.2f gyro_offset=%+.3f battery=%.1fV used=%.1f/%.0fs "
                            "moves=%d watcher=%s nearest=%dmm left=%dmm right=%dmm sides=%s",
-                           motion.busy() ? kind_name(motion.kind()) : "idle", motion.to_go(),
+                           manual.active() ? "manual" : motion.busy() ? kind_name(motion.kind()) : "idle",
+                           motion.to_go(),
                            fault.c_str(), block ? block : "", source_name(motion.source()),
                            motion.heading_error_deg(), drive.gyro().bias_deg_s(),
                            last.basic.battery_decivolts / 10.0, motion_used_s, budget_s, moves_done,
@@ -714,7 +882,8 @@ int main(int argc, char** argv) {
                 commands.reply(from, "ok quitting");
                 quit = true;
             } else {
-                commands.reply(from, "refused unknown command (fwd M, turn DEG, stop, status, clear, quit)");
+                commands.reply(from, "refused unknown command (fwd M, turn DEG, vel M_PER_S DEG_PER_S, "
+                                     "stop, status, clear, quit)");
             }
         }
         if (quit) break;
@@ -773,6 +942,37 @@ int main(int argc, char** argv) {
                 }
                 write_log();
             }
+            // ---- Steering by hand ----
+            if (manual.active()) {
+                control::ManualInput hand;
+                hand.dt_s = in.dt_s;
+                hand.heading_deg = in.gyro_heading_deg;
+                hand.heading_ok = in.gyro_ok && on_floor;  // propped up, the body does not turn
+                hand.stationary = in.stationary;
+                manual_out = manual.update(hand);
+                want = {.v_m_s = manual_out.v_m_s, .w_rad_s = manual_out.w_rad_s};
+                if (const auto ended = manual.take_end()) {
+                    const std::string summary = manual_summary();
+                    if (*ended == control::ManualEnd::TimedOut) {
+                        // Keys let go without a word, the page closed, the
+                        // network gone: all look like this. Zero goes out
+                        // just below, on this same packet.
+                        const std::string text3 = format(
+                            "stopped %u manual %s reason=no steering command for %.0f ms", move_id,
+                            summary.c_str(), kManualTimeoutS * 1000.0);
+                        std::printf("%s\n", text3.c_str());
+                        commands.reply(manual_from, text3);
+                        manual_ended(now, kSettleNs);
+                    } else {
+                        ++moves_done;
+                        std::printf("done %u manual %s used=%.1f/%.0fs\n", move_id, summary.c_str(),
+                                    motion_used_s, budget_s);
+                        manual_ended(now, kSettleNs / 2);
+                    }
+                    write_log();
+                }
+            }
+
             if (!motion.busy() && have_pending) {
                 have_pending = false;
                 const std::string answer = try_start(pending, now, true);
@@ -784,8 +984,9 @@ int main(int argc, char** argv) {
 
             kobuki::BaseControl cmd{};
             control::DriveCommand wire{};
-            const bool sending = motion.busy() || now < zero_until;
-            if (motion.busy()) {
+            const bool driving = motion.busy() || manual.active();
+            const bool sending = driving || now < zero_until;
+            if (driving) {
                 // Each wheel's command is capped at kMaxSpeed here, and again
                 // on the wire value below.
                 wire = drive.correct(want.v_m_s, want.w_rad_s, kMaxSpeed);
@@ -812,8 +1013,13 @@ int main(int argc, char** argv) {
             // the flag to go by (not every reason has a bit).
             state.faults_latched = fault.empty() ? std::uint16_t{0} : fault_bits;
             state.command_stale = false;
-            state.v_out_m_s = want.v_m_s;
-            state.w_out_rad_s = want.w_rad_s;
+            // Steered by hand, the published command is the person's own
+            // (after limits and ramps), not the heading correction: this
+            // is what a recording uses as the label.
+            const double v_asked = manual.active() ? manual_out.v_label_m_s : want.v_m_s;
+            const double w_asked = manual.active() ? manual_out.w_label_rad_s : want.w_rad_s;
+            state.v_out_m_s = v_asked;
+            state.w_out_rad_s = w_asked;
             state.v_wire_m_s = wire.v_m_s;
             state.w_wire_rad_s = wire.w_rad_s;
             state.wire_command = cmd;
@@ -833,6 +1039,12 @@ int main(int argc, char** argv) {
             status.heading_setpoint_deg = motion.setpoint_deg();
             status.heading_error_deg = motion.heading_error_deg();
             status.to_go = motion.to_go();
+            if (manual.active()) {
+                status.kind = control::MoveKind::Manual;
+                status.phase = control::MovePhase::Running;
+                status.heading_error_deg = manual.heading_error_deg();  // 0 unless holding a straight
+                status.heading_setpoint_deg = drive.gyro().heading_deg() + status.heading_error_deg;
+            }
             status.locked = file_exists(stop_file) || (!armed_file.empty() && !file_exists(armed_file));
             status.faulted = !fault.empty();
             status.motion_used_s = motion_used_s;
@@ -851,10 +1063,12 @@ int main(int argc, char** argv) {
             // A copy into shared memory: no system call, no lock, no waiting.
             telemetry.publish(state, status);
 
-            if (sending && !log_path.empty() && log_rows.size() < kMaxLogRows) {
+            if (sending && !log_path.empty() && log_rows.size() < max_log_rows) {
                 log_rows.push_back(
                     {static_cast<double>(now - start) / core::kNsPerSec, move_id,
-                     active_kind == control::MoveKind::Turn ? 't' : 'f', last.basic.timestamp_ms,
+                     active_kind == control::MoveKind::Turn ? 't'
+                         : active_kind == control::MoveKind::Manual ? 'm' : 'f',
+                     last.basic.timestamp_ms,
                      cmd.speed_mm_s, cmd.radius_mm, last.basic.left_encoder,
                      last.basic.right_encoder, last.basic.left_pwm, last.basic.right_pwm,
                      static_cast<float>(want.v_m_s * 1000.0),
@@ -863,14 +1077,19 @@ int main(int argc, char** argv) {
                      static_cast<float>(wheels.right_m_s() * 1000.0),
                      static_cast<float>(in.gyro_heading_deg),
                      static_cast<float>(in.encoder_heading_deg),
-                     static_cast<float>(motion.heading_error_deg()), m.nearest_mm, m.left_mm,
-                     m.right_mm});
+                     static_cast<float>(manual.active() ? manual.heading_error_deg()
+                                                        : motion.heading_error_deg()),
+                     m.nearest_mm, m.left_mm, m.right_mm, static_cast<float>(v_asked * 1000.0),
+                     static_cast<float>(w_asked * kDegPerRad)});
             }
         }
-        if (!motion.busy() && now >= zero_until) write_log();
+        if (!motion.busy() && !manual.active() && now >= zero_until) write_log();
     }
 
     send_stop(port);  // always, whatever ended the loop
+    if (manual.active()) {
+        commands.reply(manual_from, format("stopped %u manual reason=the drive program is exiting", move_id));
+    }
     if (motion.busy()) {
         tell_waiters(format("stopped %u %s reason=the drive program is exiting", move_id,
                             kind_name(active_kind)));

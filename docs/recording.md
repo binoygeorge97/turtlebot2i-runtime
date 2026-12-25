@@ -105,7 +105,7 @@ recordings/20261224_215500/
 | `v_cmd_m_s`, `w_cmd_rad_s` | **The label**: forward speed and turn rate (left positive) being sent to the base at that moment |
 | `v_meas_m_s`, `w_meas_rad_s` | What the wheels were really doing |
 | `x_m`, `y_m`, `heading_rad` | Where the robot thought it was (drifts) |
-| `move_id`, `move_kind`, `move_phase` | What the drive program was doing: kind 0 none, 1 forward, 2 turn |
+| `move_id`, `move_kind`, `move_phase` | What the drive program was doing: kind 0 none, 1 forward, 2 turn, 3 steered by hand |
 | `watcher_clear`, `nearest_mm`, `left_mm`, `right_mm` | What the obstacle watcher saw ahead and to each side |
 | `base_stamp_ns`, `base_tick` | Which row of `base.csv` the base columns were copied from |
 
@@ -116,7 +116,9 @@ second, and so on. Frames and ticks share one clock, so they line up exactly.
 
 **The command columns** are `BaseSample::v_target_m_s` and `w_target_rad_s`:
 what the control tick sent to the wheels after its limits and ramps, not the
-raw request.
+raw request. While a person steers (`move_kind` 3) they are the person's
+command after the limits and ramps, without the small heading correction
+the drive program adds on straights (docs/teleop.md).
 
 A recorder that is killed leaves a usable recording: rows are flushed once a
 second, and `meta.json` says `"complete": false`.
@@ -146,11 +148,12 @@ second, and `meta.json` says `"complete": false`.
   instant; `depth_stamp_ns` says how far apart each pair is.
 - Half-size depth takes every second pixel. Its focal length in `meta.json`
   is halved to match.
-- The labels are whatever drove the robot. Today that is the drive program
-  carrying out fixed moves ("forward 60 cm", "turn 30 degrees"), not a person
-  steering, so a network trained on it learns those moves and nothing about
-  choosing a path. Steering by hand while recording needs a manual driving
-  control, which does not exist yet.
+- The labels are whatever drove the robot. Frames with `move_kind` 1 or 2
+  come from the drive program carrying out fixed moves ("forward 60 cm",
+  "turn 30 degrees"); a network trained on those learns the moves and nothing
+  about choosing a path. Frames with `move_kind` 3 were steered by a person
+  from the keyboard (docs/teleop.md), and are the ones to train on. Keep
+  only those, for example `frames["move_kind"] == 3`.
 
 ## Reading a recording in Python
 

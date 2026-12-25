@@ -69,7 +69,7 @@ class Recording:
 
     frames  one row per camera frame (numpy structured array). Useful columns:
             stamp_ns, v_cmd_m_s, w_cmd_rad_s, v_meas_m_s, w_meas_rad_s,
-            x_m, y_m, heading_rad, move_kind (0 none, 1 forward, 2 turn),
+            x_m, y_m, heading_rad, move_kind (0 none, 1 forward, 2 turn, 3 steered by hand),
             nearest_mm, left_mm, right_mm, depth_index (-1 = no depth image)
     base    one row per control tick, 50 per second: the same and more
     meta    meta.json as a dict

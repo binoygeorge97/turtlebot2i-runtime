@@ -14,7 +14,7 @@ namespace tb::control {
 
 struct DriveStatus {
     std::uint32_t move_id = 0;            // counts accepted moves; 0 = none yet
-    MoveKind kind = MoveKind::None;       // the move in progress
+    MoveKind kind = MoveKind::None;       // the move in progress, or Manual: steered by hand
     MovePhase phase = MovePhase::Idle;
     HeadingSource heading_source = HeadingSource::Encoders;
     double heading_setpoint_deg = 0.0;    // where the robot should point (frame of heading_source)

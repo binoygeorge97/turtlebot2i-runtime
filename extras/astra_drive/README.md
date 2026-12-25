@@ -24,6 +24,7 @@ frame. Any other depth source could send the same message.
 | `drive_sim.sh`, `fake_watcher.py` | Tests of `kobuki_drive` against `fake_kobuki`, with no robot and no camera: the floor drive's path, small turns, steps run together, and every stop and lock. `B=path/to/build drive_sim.sh`. |
 | `sim/OpenNI.h` | A stand-in for the SDK's header that plays drawn scenes (floor, boxes, camera height and tilt, changing over time) as depth frames. `drive_sim.sh watcher` builds the real `astra_guard.cpp` against it and runs it with the drive program: a box appearing and leaving, a table leg beside the path, start-up on a bag, a knocked camera, a platform. No colour stream, and none of the real camera's noise or holes. |
 | `step_sim.sh`, `closed_loop_sim.sh` | The earlier tests of the single-move tool, `kobuki_wheel_test`. |
+| `manual_sim.sh`, `hold_vel.py` | Tests like those of `drive_sim.sh`, for steering by hand (`vel` requests, docs/teleop.md): `hold_vel.py` plays a person holding a key. Driving, silence, refusals, every stop and lock. `B=path/to/build manual_sim.sh`. |
 
 What the side reading cannot do: the Astra sees about 58 degrees and nothing
 nearer than 0.6 m, so a point 30 cm to the side is in view from about 0.55 m

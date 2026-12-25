@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TurtleBot 2i keyboard driving</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="bar">
+  <div class="brand">TurtleBot 2i <span>keyboard driving</span></div>
+  <div id="link" class="pill wait">Connecting…</div>
+  <div class="spacer"></div>
+  <button id="stop" class="stop" title="Stop now (Space)">Stop <kbd>Space</kbd></button>
+  <button id="lock" class="lock" title="Stop and lock the robot (Esc)">Stop and lock <kbd>Esc</kbd></button>
+</header>
+
+<main>
+  <section class="view">
+    <div class="picture">
+      <img id="picture" alt="What the robot's camera sees">
+      <div id="picture-note" class="note">Waiting for the camera…</div>
+      <div id="banner" class="banner" hidden></div>
+    </div>
+    <div id="why" class="why" hidden></div>
+  </section>
+
+  <aside class="side">
+    <section class="card" id="key-card" hidden>
+      <h2>Key</h2>
+      <p>This page needs the key that the teleop server printed when it started.</p>
+      <form id="key-form">
+        <input id="key-input" autocomplete="off" spellcheck="false" placeholder="key">
+        <button type="submit">Use it</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Driving</h2>
+      <button id="arm" class="arm" disabled>Start driving <kbd>Enter</kbd></button>
+      <p id="arm-note" class="hint">Keys do nothing until driving is switched on.</p>
+      <div class="keys" aria-hidden="true">
+        <div></div><div class="key" data-key="up">W<small>forward</small></div><div></div>
+        <div class="key" data-key="left">A<small>left</small></div>
+        <div class="key off" data-key="down">S<small>no reverse</small></div>
+        <div class="key" data-key="right">D<small>right</small></div>
+      </div>
+      <p class="hint">Hold a key to move, let go to stop. The arrow keys work too. Clicking
+        another window stops the robot and switches driving off.</p>
+    </section>
+
+    <section class="card">
+      <h2>Robot</h2>
+      <dl>
+        <dt>Asked for</dt><dd id="asked">–</dd>
+        <dt>Doing</dt><dd id="measured">–</dd>
+        <dt>Ahead</dt><dd id="ahead">–</dd>
+        <dt>Sides</dt><dd id="sides">–</dd>
+        <dt>Motion left</dt><dd id="budget">–</dd>
+        <dt>Battery</dt><dd id="battery">–</dd>
+        <dt>Link</dt><dd id="lag">–</dd>
+      </dl>
+    </section>
+
+    <section class="card">
+      <h2>What full keys mean</h2>
+      <p id="limits" class="hint">–</p>
+    </section>
+  </aside>
+</main>
+
+<script src="teleop.js"></script>
+</body>
+</html>
