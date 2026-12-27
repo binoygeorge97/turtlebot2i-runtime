@@ -63,7 +63,7 @@ stops() {
   world "$FLOOR" "--block-at 8" "--budget-s 200"
   ( sleep 7; truth; sleep 3; echo "  3 s later (the same place = it stopped at once):"; truth ) &
   c line 1.2 0.10; wait $!; truth; c status; end
-  title "stops b: the watcher loses the floor for 2 s, twice (the dark carpet): waits, then carries on to the end"
+  title "stops b: the watcher loses the floor for 2 s (the dark carpet): waits, then carries on to the end"
   world "$FLOOR" "--block-at 8 --clear-at 10" "--budget-s 200 --log $W/wait.csv"
   c line 1.2 0.10; truth; grep "path waiting\|path carries on" $W/drive.out | sed 's/^/  /'
   python3 $HERE/path_log.py $W/wait.csv
