@@ -404,6 +404,8 @@ asks the same question with the limits as part of it
 ```bash
 ./build/kobuki_drive_cmd follow mpc 15   # MPC steers the paths that follow; the nose
                                          #   stays within 15 degrees of the path
+./build/kobuki_drive_cmd follow mpc 15 0.26   # the same, and the plan is told that the
+                                         #   robot's turning is 0.26 s late (see below)
 ./build/kobuki_drive_cmd follow lqr      # back to LQR
 ./build/kobuki_drive_cmd follow          # says which
 ```
@@ -454,12 +456,66 @@ every path is the swing limit as a number that is held. On 2026-12-27 a
 cabinet and a couch beside the path stopped the LQR drives that swung 18
 and 27 degrees.
 
-Working out one turn rate takes 0.07 ms typically and 1 ms at most on the
-build machine (a 2.1 GHz Xeon), in a control period of 20 ms. It has not
-been measured on the robot's Celeron yet: `path_sim.sh mpc` run there prints
-it, and so does every path's summary (`step_us=mean/max`).
+### On the robot
 
-MPC has not been driven on the real robot yet.
+Driven on 2026-12-27 on the lab carpet with keen weights (`lqr 0.02 20`),
+after one run with the wheels off the floor. The logs are in the project's
+files (`mpc_run1` to `mpc_run5`). Positions are the robot's own estimate;
+nothing was measured with a tape.
+
+| Run | Result |
+| --- | --- |
+| 2 m line 10 cm to the right, narrow aisle, swing up to 15 | swing 15.5 degrees; the side check stopped it after 24 cm with the couch 27.5 cm from the centreline (limit 30 cm) |
+| the same, swing up to 8 | finished, no stops: swing 8.3 degrees, within 1 cm after 67 cm (18 s), not past the line, ended 0.5 mm off |
+| 1.5 m line 10 cm to the right, open area, no swing limit | swing 26.0 degrees, within 1 cm after 30.3 cm (8.6 s), past the line by 1.1 mm, 3.9 s at the turn rate limit |
+| keen LQR on that line, the same afternoon | swing 26.6 degrees, within 1 cm after 29.9 cm (8.5 s), past the line by 1.2 mm, 3.9 s at the limit |
+| 30 cm, a 45 degree arc of 1 m radius to the right, 30 cm | 138.3 cm in 37.3 s, largest sideways error 0.5 mm, ended at the same point as the LQR curve |
+
+So the floor agrees with the simulation. Without a swing limit MPC and the
+clipped LQR drive alike. With one, MPC took the narrow aisle where keen LQR
+(a 22 degree swing) was stopped by the couch, at the price of 67 cm instead
+of 30 cm to reach the line.
+
+Working out one turn rate takes 0.8 to 1.0 ms typically on the robot's
+Celeron and 2.4 ms at worst over the five runs, in a control period of
+20 ms (0.07 ms on a 2.1 GHz Xeon). The solver took 6 to 12 iterations, and
+no packet was left to the LQR law. Every path's summary prints the time
+(`step_us=mean/max`).
+
+### The turning lag
+
+In both runs with a swing limit the nose went past it: 15.5 degrees for 15,
+8.3 for 8. The plan takes a turn rate as had the moment it is asked for.
+The robot's is not. Fitted to six floor runs (LQR and MPC), the turn rate
+of the wheels follows what the controller asked for like a 0.18 s lag after
+0.08 s in which nothing happens, about a quarter of a second late in all.
+A plan that does not know this turns back a quarter of a second late.
+
+`follow mpc SWING_DEG LAG_S` (or `--mpc-lag`) tells it. MPC then plans from
+where the robot will be once the turning already under way has played out,
+instead of from where it is now: the heading error plus `LAG_S` times how
+fast the heading error is changing at this moment (measured from the gyro
+heading over the last three packets), and the sideways error likewise. For
+a robot whose turn rate follows the command with a plain lag that is the
+same control problem exactly, so the plan and the solver are unchanged.
+`src/control/path_follower.hpp` has the reasoning. `LAG_S` is 0 unless
+said, which is the plan exactly as it was driven above; LQR does not use it.
+
+In simulation the base can be made to turn as late as the real one
+(`fake_kobuki --floor-lag`; `path_sim.sh lag` runs this). The same 2 m line
+10 cm to the right with keen weights, on that robot:
+
+| Swing limit | Plan as first driven (lag 0) | Plan told of the lag (0.26 s) |
+| --- | --- | --- |
+| 15 degrees | swing 15.3, within 1 cm after 40.6 cm (11.3 s), past by 1.0 mm | swing 15.0, within 1 cm after 41.1 cm (11.5 s), past by 1.1 mm |
+| 8 degrees | swing 8.4, within 1 cm after 67.2 cm (18.3 s), past by 0.2 mm | swing 8.0, within 1 cm after 67.7 cm (18.4 s), past by 0.3 mm |
+
+What it buys is the swing limit held to the number that was asked for.
+Nothing else changes by more than half a centimetre or a fifth of a second.
+It is not sensitive to the number: told 0.26 s, a simulated robot with no lag, half
+the lag or one and a half times the lag stays within 0.02 degrees of its
+limit on a line. Without a swing limit there is nothing for it to improve.
+It has not been driven on the real robot yet.
 
 ## The drive log as data
 
