@@ -26,6 +26,8 @@
 //                  left) until told otherwise. Good for 300 ms only, so it
 //                  has to be repeated (tools/teleop_server.cpp does, while a
 //                  key is held). "vel 0 0" slows to a stop. See below.
+//   line METRES [OFFSET]   follow a straight line with LQR (see below)
+//   arc RADIUS DEGREES     follow an arc with LQR, + is to the left
 //   stop           end the current move now
 //   status         one line about everything
 //   clear          allow moves again after a safety stop (the operator's call)
@@ -46,9 +48,29 @@
 // hand is the person's command after those limits, not the small heading
 // correction added on straights. --log has both.
 //
+// Following a path (control/path_follower.hpp) is a third way to drive. "line"
+// lays a straight line ahead of the robot, parallel to where it points and
+// OFFSET metres to its left (negative: right, default 0, at most 0.20), and
+// the robot steers onto it and along it: sideways error and heading error
+// in, turn rate out, with gains from LQR. "line" or "arc" sent while a path
+// is being followed adds a piece to its end. One at a time with the other
+// two ways to drive. Every stop listed below applies unchanged, and it needs
+// the obstacle watcher's "clear" throughout, like a forward move. One thing
+// differs: when the watcher says "not clear" or goes silent, the robot stops
+// at once as always, but the path is kept for up to 10 s, and followed again
+// from where the robot stands when the watcher says "clear". A path is long,
+// and the watcher loses the lab's dark carpet for a second now and then;
+// LQR does not mind where it starts from. It drives
+// slower than a move (each wheel between the creep speed and --speed, so
+// 0.0375 m/s by default), but further in one go: up to 2 m may lie ahead.
+// It also stops, and locks, when the robot is more than 0.40 m or 80 degrees
+// off the path. --lqr-y-tol and --lqr-heading-tol set what LQR counts as a
+// large error (0.05 m, 20 degrees): smaller is keener.
+//
 // Limits that cannot be changed from the command line:
 //   speed     at most 0.10 m/s at the wheel, on the wire too  (kMaxSpeed)
 //   one move  at most 0.30 m or 90 degrees
+//   one path  at most 2 m ahead at any time
 //   budget    --budget-s seconds of motion per start of this program, at most 600
 //
 // No move starts, and a running move stops (zero velocity at once), on:
@@ -101,6 +123,7 @@
 #include "control/manual_drive.hpp"
 #include "control/messages.hpp"
 #include "control/motion_executor.hpp"
+#include "control/path_follower.hpp"
 #include "core/clock.hpp"
 #include "drivers/kobuki/frame_parser.hpp"
 #include "drivers/kobuki/packet_builder.hpp"
@@ -116,11 +139,13 @@ constexpr double kMaxSpeed = 0.10;      // m/s at the wheel
 constexpr double kMinSpeed = 0.03;
 constexpr double kMaxStepM = 0.30;
 constexpr double kMaxTurnDeg = 90.0;
+constexpr double kMaxPathM = 2.0;        // of a path, still ahead
 constexpr double kMaxBudgetS = 600.0;
 constexpr core::TimeNs kListenNs = 500 * core::kNsPerMs;
 constexpr core::TimeNs kLinkTimeoutNs = 100 * core::kNsPerMs;
 constexpr core::TimeNs kSettleNs = 500 * core::kNsPerMs;
 constexpr core::TimeNs kClearanceTimeoutNs = 300 * core::kNsPerMs;
+constexpr core::TimeNs kPathWaitNs = 10 * core::kNsPerSec;  // a path waits this long for the watcher
 constexpr double kManualTimeoutS = 0.30;   // a "vel" request is good for this long
 constexpr double kMaxTurnRateDegS = 90.0;  // more than any wheel limit allows; catches nonsense
 constexpr double kDegPerRad = 180.0 / 3.14159265358979323846;
@@ -262,6 +287,7 @@ const char* kind_name(control::MoveKind k) {
         case control::MoveKind::Forward: return "fwd";
         case control::MoveKind::Turn: return "turn";
         case control::MoveKind::Manual: return "manual";
+        case control::MoveKind::Path: return "path";
         case control::MoveKind::None: break;
     }
     return "none";
@@ -284,7 +310,7 @@ std::string format(const char* fmt, ...) {
 struct LogRow {
     double t_s;
     std::uint32_t move_id;
-    char kind;  // 'f' forward, 't' turn, 'm' steered by hand
+    char kind;  // 'f' forward, 't' turn, 'm' steered by hand, 'p' following a path
     std::uint16_t base_ms;
     std::int16_t cmd_speed_mm_s;
     std::int16_t cmd_radius_mm;
@@ -304,6 +330,8 @@ struct LogRow {
     std::uint16_t right_room_mm;
     float v_asked_mm_s;    // steered by hand: the person's command; else the same as the target
     float w_asked_deg_s;
+    float cross_track_mm;  // following a path: sideways error (+ is left of it), else 0
+    float along_mm;        // ... and how far along the path
 };
 // Rows are kept in memory and written out whenever the robot comes to rest,
 // so the file is never touched in the middle of a drive. A move is short; a
@@ -316,7 +344,7 @@ constexpr std::size_t kLogRowsSpare = 1024;
                  "usage: %s --port PATH (--wheels-off-floor | --on-floor) "
                  "(--clear-port N | --no-watcher) [--cmd-port N] [--side-min M] "
                  "[--stop-file PATH] [--armed-file PATH] [--budget-s S] [--speed M_PER_S] "
-                 "[--log FILE]\n"
+                 "[--lqr-y-tol M] [--lqr-heading-tol DEG] [--log FILE]\n"
                  "  speed is capped at %.2f m/s, the budget at %.0f s\n",
                  argv0, kMaxSpeed, kMaxBudgetS);
     std::exit(2);
@@ -337,6 +365,8 @@ int main(int argc, char** argv) {
     double side_min = 0.30;
     double budget_s = 60.0;
     double speed = 0.05;
+    double lqr_y_tol = 0.05;
+    double lqr_heading_tol = 20.0;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--port" && i + 1 < argc) port_path = argv[++i];
@@ -350,6 +380,8 @@ int main(int argc, char** argv) {
         else if (arg == "--armed-file" && i + 1 < argc) armed_file = argv[++i];
         else if (arg == "--budget-s" && i + 1 < argc) budget_s = std::atof(argv[++i]);
         else if (arg == "--speed" && i + 1 < argc) speed = std::atof(argv[++i]);
+        else if (arg == "--lqr-y-tol" && i + 1 < argc) lqr_y_tol = std::atof(argv[++i]);
+        else if (arg == "--lqr-heading-tol" && i + 1 < argc) lqr_heading_tol = std::atof(argv[++i]);
         else if (arg == "--log" && i + 1 < argc) log_path = argv[++i];
         else usage(argv[0]);
     }
@@ -379,6 +411,12 @@ int main(int argc, char** argv) {
     }
     if (side_min < 0.0 || side_min > 1.0) {
         std::fprintf(stderr, "refusing: --side-min must be in [0, 1] m (0 = do not use the sides)\n");
+        return 2;
+    }
+    if (!(lqr_y_tol >= 0.005) || lqr_y_tol > 0.5 || !(lqr_heading_tol >= 2.0) ||
+        lqr_heading_tol > 90.0) {
+        std::fprintf(stderr, "refusing: --lqr-y-tol must be in [0.005, 0.5] m and "
+                             "--lqr-heading-tol in [2, 90] degrees\n");
         return 2;
     }
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -433,6 +471,19 @@ int main(int argc, char** argv) {
     // or the requests have stopped for a while (nobody is holding a key).
     bool stop_holds = false;
     core::TimeNs last_motion_request = 0;
+
+    // Following a path with LQR: each wheel between the creep speed and the
+    // moves' speed, so there is turn rate to steer with in both directions.
+    control::PathConfig path_config;
+    path_config.wheel_max_m_s = speed;
+    path_config.wheel_min_m_s = motion_config.creep_m_s;
+    path_config.y_tolerance_m = lqr_y_tol;
+    path_config.heading_tolerance_deg = lqr_heading_tol;
+    path_config.max_length_m = kMaxPathM;
+    control::PathFollower path(path_config);
+    bool path_waiting = false;            // stopped for the watcher, path kept
+    core::TimeNs path_waiting_since = 0;
+    int path_waits = 0;
 
     kobuki::FrameParser parser;
     std::array<std::uint8_t, 256> rx{};
@@ -543,12 +594,12 @@ int main(int argc, char** argv) {
                                 "right_encoder,left_pwm,right_pwm,v_target_mm_s,w_target_deg_s,"
                                 "left_mm_s,right_mm_s,gyro_heading_deg,encoder_heading_deg,"
                                 "heading_error_deg,nearest_mm,left_room_mm,right_room_mm,"
-                                "v_asked_mm_s,w_asked_deg_s\n");
+                                "v_asked_mm_s,w_asked_deg_s,cross_track_mm,along_mm\n");
                 log_header_needed = false;
             }
             for (const LogRow& r : log_rows) {
                 std::fprintf(f, "%.3f,%u,%c,%u,%d,%d,%u,%u,%d,%d,%.1f,%.2f,%.1f,%.1f,%.2f,%.2f,%.2f,%u,%u,%u,"
-                                "%.1f,%.2f\n",
+                                "%.1f,%.2f,%.1f,%.1f\n",
                              r.t_s, r.move_id, r.kind, r.base_ms, r.cmd_speed_mm_s, r.cmd_radius_mm,
                              r.left_encoder, r.right_encoder, r.left_pwm, r.right_pwm,
                              static_cast<double>(r.v_target_mm_s),
@@ -558,7 +609,9 @@ int main(int argc, char** argv) {
                              static_cast<double>(r.encoder_heading_deg),
                              static_cast<double>(r.heading_error_deg), r.nearest_mm, r.left_room_mm,
                              r.right_room_mm, static_cast<double>(r.v_asked_mm_s),
-                             static_cast<double>(r.w_asked_deg_s));
+                             static_cast<double>(r.w_asked_deg_s),
+                             static_cast<double>(r.cross_track_mm),
+                             static_cast<double>(r.along_mm));
             }
             std::fclose(f);
         }
@@ -597,6 +650,7 @@ int main(int argc, char** argv) {
     auto try_start = [&](const Request& request, core::TimeNs now, bool from_queue) -> std::string {
         const bool forward = request.kind == control::MoveKind::Forward;
         if (manual.active()) return "refused busy (the robot is being steered by hand)";
+        if (path.active()) return "refused busy (the robot is following a path)";
         if (!fault.empty()) return "refused locked after a safety stop (" + fault + "); needs a clear";
         if (const char* block = block_reason(now)) return std::string("refused ") + block;
         if (motion_used_s >= budget_s) {
@@ -704,6 +758,7 @@ int main(int argc, char** argv) {
             return refuse("that is not a speed this robot drives at", false);
         }
         if (motion.busy() || have_pending) return "refused busy (a move is running or waiting)";
+        if (path.active()) return "refused busy (the robot is following a path)";
         if (!fault.empty()) return "refused locked after a safety stop (" + fault + "); needs a clear";
         if (const char* block = block_reason(now)) return refuse(block, true);
         if (motion_used_s >= budget_s) {
@@ -732,6 +787,93 @@ int main(int argc, char** argv) {
         return format("ok vel %.3f %+.1f%s", manual.requested_v_m_s(),
                       manual.requested_w_rad_s() * kDegPerRad,
                       result == control::ManualDrive::Request::Limited ? " limited" : "");
+    };
+
+    // ---- Following a path ----
+
+    auto path_summary = [&](const control::PathReport& r) {
+        return format("length=%.3f along=%.3f cross_track=%+.4f heading_error=%+.2f "
+                      "largest_cross_track=%.4f at=(%.3f,%+.3f) turned=%+.1f time=%.1f pieces=%d",
+                      r.length_m, r.along_m, r.cross_track_m, r.heading_error_deg,
+                      r.largest_cross_track_m, r.x_m, r.y_m, r.turned_deg, r.seconds, r.segments) +
+               (path_waits > 0 ? format(" waited_for_watcher=%d", path_waits) : std::string());
+    };
+
+    // After any end of path following: the moves' heading setpoint is stale.
+    auto path_ended = [&](core::TimeNs now, core::TimeNs settle_ns) {
+        path_waiting = false;
+        want = {};
+        zero_until = now + settle_ns;
+        active_kind = control::MoveKind::None;
+        motion.reanchor();
+    };
+
+    // Stop following now. `latch` keeps the robot from moving again until a clear.
+    auto stop_path = [&](const std::string& why, bool latch, core::TimeNs now) {
+        path.abort();
+        const auto report = path.take_report();
+        send(port, {});
+        last_cmd = {};
+        if (latch && fault.empty()) {
+            fault = why;
+            fault_bits = active_fault_bits();
+        }
+        const std::string text =
+            format("stopped %u path %s reason=%s%s", move_id,
+                   report ? path_summary(*report).c_str() : "", why.c_str(),
+                   latch ? " -- locked until cleared" : "");
+        std::printf("%s\n", text.c_str());
+        tell_waiters(text);
+        path_ended(now, kSettleNs);
+    };
+
+    // A "line" or "arc" request. Returns the answer for whoever asked.
+    auto try_path = [&](bool arc, double first, double second, const sockaddr_in& from,
+                        core::TimeNs now) -> std::string {
+        if (manual.active()) return "refused busy (the robot is being steered by hand)";
+        if (motion.busy() || have_pending) return "refused busy (a move is running or waiting)";
+        if (!fault.empty()) return "refused locked after a safety stop (" + fault + "); needs a clear";
+        if (const char* block = block_reason(now)) return std::string("refused ") + block;
+        if (motion_used_s >= budget_s) {
+            return format("refused the %.0f s motion budget is used up", budget_s);
+        }
+        if (const std::string why = watcher_reason(now); !why.empty()) return "refused " + why;
+        if (!ready || tick_count == 0) return "refused not ready yet";
+
+        const auto result = arc ? path.add_arc(first, second) : path.add_line(first, second);
+        switch (result) {
+            case control::PathFollower::Add::Started:
+                drive.reset();
+                ++move_id;
+                path_waits = 0;
+                active_kind = control::MoveKind::Path;
+                waiters.assign(1, from);
+                std::printf("move %u: path, %s %.3f %+.3f, at %.4f m/s, turn rate up to %.1f deg/s\n",
+                            move_id, arc ? "arc" : "line", first, second, path.speed_m_s(),
+                            path.turn_rate_limit_rad_s() * kDegPerRad);
+                return format("accepted %u", move_id);
+            case control::PathFollower::Add::Extended:
+                if (waiters.size() < 8) waiters.push_back(from);
+                std::printf("move %u: path extended, %s %.3f %+.3f, %.3f to go\n", move_id,
+                            arc ? "arc" : "line", first, second, path.to_go_m());
+                return format("accepted %u extended to_go=%.3f", move_id, path.to_go_m());
+            case control::PathFollower::Add::NotReady:
+                return "refused not ready yet";
+            case control::PathFollower::Add::TooLong:
+                return format("refused a path has at most %.1f m ahead of the robot", kMaxPathM);
+            case control::PathFollower::Add::Full:
+                return "refused the path has as many pieces as it can hold";
+            case control::PathFollower::Add::Ending:
+                return "refused the path is already coming to rest";
+            case control::PathFollower::Add::BadAmount:
+                break;
+        }
+        return arc ? format("refused an arc has a radius of at least %.2f m and turns by at "
+                            "most %.0f degrees either way, and not 0",
+                            path.smallest_radius_m(), path_config.max_arc_deg)
+                   : format("refused a line is longer than 0, and starts at most %.2f m to "
+                            "either side (and only the first piece of a path may)",
+                            path_config.max_offset_m);
     };
 
     control::BaseState state{};
@@ -826,6 +968,38 @@ int main(int argc, char** argv) {
             } else if (motion_used_s >= budget_s) {
                 stop_manual(format("the %.0f s motion budget is used up", budget_s), false, now);
             }
+        } else if (path.active()) {
+            if (const char* block = block_reason(now)) {
+                stop_path(block, true, now);
+            } else if (drive.stalled()) {
+                stop_path("a wheel is not turning (stalled, or its encoder stopped counting)", true, now);
+            } else if (drive.overspeed()) {
+                stop_path("a wheel is running faster than asked", true, now);
+            } else if (motion_used_s >= budget_s) {
+                stop_path(format("the %.0f s motion budget is used up", budget_s), false, now);
+            } else if (const std::string why = watcher_reason(now); !why.empty()) {
+                // Zero at once, as for a move. The path is kept for a while.
+                if (!path_waiting) {
+                    path_waiting = true;
+                    path_waiting_since = now;
+                    ++path_waits;
+                    send(port, {});
+                    last_cmd = {};
+                    want = {};
+                    std::printf("move %u: path waiting, %.3f m to go: %s\n", move_id,
+                                path.to_go_m(), why.c_str());
+                } else if (now - path_waiting_since > kPathWaitNs) {
+                    stop_path(why + format(" (waited %.0f s for it to clear)",
+                                           static_cast<double>(kPathWaitNs) / core::kNsPerSec),
+                              false, now);
+                }
+            } else if (path_waiting) {
+                path_waiting = false;
+                drive.reset();
+                std::printf("move %u: path carries on after %.1f s, %.3f m to go\n", move_id,
+                            static_cast<double>(now - path_waiting_since) / core::kNsPerSec,
+                            path.to_go_m());
+            }
         }
 
         // ---- Commands ----
@@ -846,9 +1020,15 @@ int main(int argc, char** argv) {
                 request.amount = amount;
                 request.from = from;
                 commands.reply(from, try_start(request, now, false));
+            } else if (w == "line" && (fields == 2 || fields == 3) && std::isfinite(amount) &&
+                       std::isfinite(second)) {
+                commands.reply(from, try_path(false, amount, second, from, now));
+            } else if (w == "arc" && fields == 3 && std::isfinite(amount) && std::isfinite(second)) {
+                commands.reply(from, try_path(true, amount, second, from, now));
             } else if (w == "stop" && fields == 1) {
                 if (motion.busy()) stop_move("stop asked for", false, now);
                 if (manual.active()) stop_manual("stop asked for", false, now);
+                if (path.active()) stop_path("stop asked for", false, now);
                 stop_holds = true;
                 commands.reply(from, "ok stopped");
             } else if (w == "clear" && fields == 1) {
@@ -867,9 +1047,12 @@ int main(int argc, char** argv) {
                     from,
                     format("status state=%s to_go=%.3f fault=[%s] blocked=[%s] heading_by=%s "
                            "heading_error=%+.2f gyro_offset=%+.3f battery=%.1fV used=%.1f/%.0fs "
-                           "moves=%d watcher=%s nearest=%dmm left=%dmm right=%dmm sides=%s",
-                           manual.active() ? "manual" : motion.busy() ? kind_name(motion.kind()) : "idle",
-                           motion.to_go(),
+                           "moves=%d watcher=%s nearest=%dmm left=%dmm right=%dmm sides=%s "
+                           "cross_track=%+.4f path_heading_error=%+.2f",
+                           manual.active() ? "manual"
+                               : path.active() ? (path_waiting ? "path-waiting" : "path")
+                               : motion.busy() ? kind_name(motion.kind()) : "idle",
+                           path.active() ? path.to_go_m() : motion.to_go(),
                            fault.c_str(), block ? block : "", source_name(motion.source()),
                            motion.heading_error_deg(), drive.gyro().bias_deg_s(),
                            last.basic.battery_decivolts / 10.0, motion_used_s, budget_s, moves_done,
@@ -877,13 +1060,15 @@ int main(int argc, char** argv) {
                                             : !clearance.fresh(now) ? "silent"
                                                                     : m.clear ? "clear" : "blocked",
                            m.nearest_mm, m.left_mm, m.right_mm,
-                           clearance.has_sides() ? "yes" : "no"));
+                           clearance.has_sides() ? "yes" : "no",
+                           path.active() ? path.cross_track_m() : 0.0,
+                           path.active() ? path.heading_error_deg() : 0.0));
             } else if (w == "quit" && fields == 1) {
                 commands.reply(from, "ok quitting");
                 quit = true;
             } else {
                 commands.reply(from, "refused unknown command (fwd M, turn DEG, vel M_PER_S DEG_PER_S, "
-                                     "stop, status, clear, quit)");
+                                     "line M [OFFSET_M], arc RADIUS_M DEG, stop, status, clear, quit)");
             }
         }
         if (quit) break;
@@ -973,6 +1158,54 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // ---- Following a path ----
+            if (path.active()) {
+                control::PathInput along;
+                along.dt_s = in.dt_s;
+                along.distance_m = in.distance_m;
+                // Propped up, the body does not turn: the encoders stand in.
+                along.heading_deg = (in.gyro_ok && on_floor) ? in.gyro_heading_deg
+                                                             : in.encoder_heading_deg;
+                along.stationary = in.stationary;
+                const control::PathOutput steer = path.update(along);
+                want = {.v_m_s = steer.v_m_s, .w_rad_s = steer.w_rad_s};
+                if (path_waiting) want = {};   // stopped for the watcher; still knows where it is
+                if (const auto report = path.take_report()) {
+                    const std::string summary = path_summary(*report);
+                    if (report->end == control::PathEnd::Reached) {
+                        ++moves_done;
+                        const std::string text4 = format("done %u path %s used=%.1f/%.0fs", move_id,
+                                                         summary.c_str(), motion_used_s, budget_s);
+                        std::printf("%s\n", text4.c_str());
+                        tell_waiters(text4);
+                        path_ended(now, kSettleNs / 2);
+                    } else {
+                        // Far off the path, or far too long on it: something
+                        // is wrong, do not carry on.
+                        const char* why = report->end == control::PathEnd::Lost
+                                              ? "the robot is too far from the path"
+                                              : "the path took far too long";
+                        if (fault.empty()) {
+                            fault = why;
+                            fault_bits = active_fault_bits();
+                        }
+                        const std::string text4 =
+                            format("stopped %u path %s reason=%s -- locked until cleared", move_id,
+                                   summary.c_str(), why);
+                        std::printf("%s\n", text4.c_str());
+                        tell_waiters(text4);
+                        path_ended(now, kSettleNs);
+                    }
+                    write_log();
+                }
+            } else {
+                // Keeps the follower's idea of where the wheels are up to date.
+                (void)path.update({.dt_s = in.dt_s, .distance_m = in.distance_m,
+                                   .heading_deg = (in.gyro_ok && on_floor) ? in.gyro_heading_deg
+                                                                           : in.encoder_heading_deg,
+                                   .stationary = in.stationary});
+            }
+
             if (!motion.busy() && have_pending) {
                 have_pending = false;
                 const std::string answer = try_start(pending, now, true);
@@ -984,7 +1217,7 @@ int main(int argc, char** argv) {
 
             kobuki::BaseControl cmd{};
             control::DriveCommand wire{};
-            const bool driving = motion.busy() || manual.active();
+            const bool driving = motion.busy() || manual.active() || path.active();
             const bool sending = driving || now < zero_until;
             if (driving) {
                 // Each wheel's command is capped at kMaxSpeed here, and again
@@ -1045,6 +1278,14 @@ int main(int argc, char** argv) {
                 status.heading_error_deg = manual.heading_error_deg();  // 0 unless holding a straight
                 status.heading_setpoint_deg = drive.gyro().heading_deg() + status.heading_error_deg;
             }
+            if (path.active()) {
+                status.kind = control::MoveKind::Path;
+                status.phase = path.settling() ? control::MovePhase::Settling
+                                               : control::MovePhase::Running;
+                status.heading_error_deg = -path.heading_error_deg();  // setpoint minus heading
+                status.heading_setpoint_deg = drive.gyro().heading_deg() + status.heading_error_deg;
+                status.to_go = path.to_go_m();
+            }
             status.locked = file_exists(stop_file) || (!armed_file.empty() && !file_exists(armed_file));
             status.faulted = !fault.empty();
             status.motion_used_s = motion_used_s;
@@ -1067,7 +1308,8 @@ int main(int argc, char** argv) {
                 log_rows.push_back(
                     {static_cast<double>(now - start) / core::kNsPerSec, move_id,
                      active_kind == control::MoveKind::Turn ? 't'
-                         : active_kind == control::MoveKind::Manual ? 'm' : 'f',
+                         : active_kind == control::MoveKind::Manual ? 'm'
+                         : active_kind == control::MoveKind::Path ? 'p' : 'f',
                      last.basic.timestamp_ms,
                      cmd.speed_mm_s, cmd.radius_mm, last.basic.left_encoder,
                      last.basic.right_encoder, last.basic.left_pwm, last.basic.right_pwm,
@@ -1078,19 +1320,22 @@ int main(int argc, char** argv) {
                      static_cast<float>(in.gyro_heading_deg),
                      static_cast<float>(in.encoder_heading_deg),
                      static_cast<float>(manual.active() ? manual.heading_error_deg()
+                                        : path.active() ? -path.heading_error_deg()
                                                         : motion.heading_error_deg()),
                      m.nearest_mm, m.left_mm, m.right_mm, static_cast<float>(v_asked * 1000.0),
-                     static_cast<float>(w_asked * kDegPerRad)});
+                     static_cast<float>(w_asked * kDegPerRad),
+                     static_cast<float>(path.active() ? path.cross_track_m() * 1000.0 : 0.0),
+                     static_cast<float>(path.active() ? path.along_m() * 1000.0 : 0.0)});
             }
         }
-        if (!motion.busy() && !manual.active() && now >= zero_until) write_log();
+        if (!motion.busy() && !manual.active() && !path.active() && now >= zero_until) write_log();
     }
 
     send_stop(port);  // always, whatever ended the loop
     if (manual.active()) {
         commands.reply(manual_from, format("stopped %u manual reason=the drive program is exiting", move_id));
     }
-    if (motion.busy()) {
+    if (motion.busy() || path.active()) {
         tell_waiters(format("stopped %u %s reason=the drive program is exiting", move_id,
                             kind_name(active_kind)));
     }

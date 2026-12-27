@@ -42,6 +42,8 @@ src/
 │   │                        closed-loop turns, knows when a move has ended
 │   ├── manual_drive.*       steering by hand: requests that run out by
 │   │                        themselves, forward only, limited and ramped
+│   ├── path_follower.*      follows lines and arcs with LQR: sideways and
+│   │                        heading error in, turn rate out
 │   ├── clearance_message.hpp  what an obstacle watcher tells the drive program
 │   └── base_controller.*    one control tick: safety, limits, ramps, output
 │
@@ -303,6 +305,49 @@ triggered): 60 cm rolls measured 0.597 to 0.600 m and held heading within
 degree turns gave 29.8 and 29.5; 5 degree turns gave 4.4 and 4.6. What that
 session found wrong was in the obstacle watcher and the drive script, see
 `extras/astra_drive/README.md`.
+
+## Following a path with LQR
+
+A move holds a heading, but never asks where the robot is sideways. Pushed
+5 cm to one side, it carries on along a parallel line. `line` and `arc`
+close that loop (`src/control/path_follower.hpp`, which also has the model
+and the maths):
+
+```bash
+./build/kobuki_drive_cmd --timeout 120 line 1.2 0.10   # a line 1.2 m long, 10 cm to the left
+./build/kobuki_drive_cmd --no-wait line 0.3            # pieces sent while one runs are added on:
+./build/kobuki_drive_cmd --no-wait arc 1.0 45          #   a 45 degree arc of 1 m radius to the left
+./build/kobuki_drive_cmd --timeout 120 line 0.3
+```
+
+- **The model.** A robot with two driven wheels cannot move sideways, so at
+  rest LQR has nothing to work with. Moving along the path at speed `v` it
+  has: sideways error changes at `v` times the heading error, and the heading
+  error changes at the turn rate. That is linear in the two errors, and LQR
+  gives the two gains of `turn rate = -k_y * sideways - k_th * heading`.
+- **The weights** are set by what counts as a large error (5 cm, 20 degrees;
+  `--lqr-y-tol`, `--lqr-heading-tol`) and by the turn rate there is.
+- **The limits.** Each wheel stays between the creep speed and `--speed`, so
+  the robot drives at 0.0375 m/s and can turn at up to 6.2 deg/s on top.
+  The sideways error that goes into the law is clipped, so that far from the
+  path the robot approaches it at 40 degrees at most.
+- **Every stop of the drive program applies.** A path needs the obstacle
+  watcher's "clear" throughout. On "not clear" the robot stops at once, as
+  always, but keeps the path for 10 s and follows it again from where it
+  stands once the watcher says "clear". More than 0.40 m or 80 degrees off
+  the path, it stops and locks.
+- **It corrects only what it measures.** Position comes from the wheels and
+  the gyro, so it drifts, and nothing here looks at the room.
+
+In simulation (`extras/astra_drive/path_sim.sh`, the same floor robot as
+above) a line laid 10 cm to the left is reached within 1 cm after 43 cm of
+travel, passed by 2 mm, and the robot ends 1.210 m ahead and 0.104 m to the
+left by the simulator's truth, heading 0.1 degrees. The line, arc, line path
+above ends within 1 cm and 0.4 degrees of where it should. Not yet driven on
+the real robot.
+
+`extras/astra_drive/path_log.py` reads the drive program's `--log` file and
+prints how the sideways error went.
 
 ## Run on the robot
 

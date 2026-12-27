@@ -94,10 +94,11 @@ struct MotionOutput {
     double w_rad_s = 0.0;
 };
 
-// Manual is not a move of this class: it is the drive program saying that a
-// person is steering (control/manual_drive.hpp). It is listed here so that
+// Manual and Path are not moves of this class: they are the drive program
+// saying that a person is steering (control/manual_drive.hpp) or that a path
+// is being followed (control/path_follower.hpp). They are listed here so that
 // one number says what the robot is doing, in status lines and recordings.
-enum class MoveKind : std::uint8_t { None, Forward, Turn, Manual };
+enum class MoveKind : std::uint8_t { None, Forward, Turn, Manual, Path };
 enum class MovePhase : std::uint8_t { Idle, Running, Settling };
 enum class MoveEnd : std::uint8_t {
     Reached,   // came to rest at the target
