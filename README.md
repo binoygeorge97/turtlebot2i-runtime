@@ -42,8 +42,11 @@ src/
 │   │                        closed-loop turns, knows when a move has ended
 │   ├── manual_drive.*       steering by hand: requests that run out by
 │   │                        themselves, forward only, limited and ramped
-│   ├── path_follower.*      follows lines and arcs with LQR: sideways and
-│   │                        heading error in, turn rate out
+│   ├── path_follower.*      follows lines and arcs with LQR or MPC: sideways
+│   │                        and heading error in, turn rate out
+│   ├── path_lqr.hpp         the LQR gain and its cost-to-go
+│   ├── path_mpc.*           MPC: a plan over the next 6 s with the limits in
+│   │                        it, and the solver for it
 │   ├── clearance_message.hpp  what an obstacle watcher tells the drive program
 │   └── base_controller.*    one control tick: safety, limits, ramps, output
 │
@@ -390,6 +393,98 @@ What those drives showed that is not LQR's doing:
 
 `extras/astra_drive/path_log.py` reads the drive program's `--log` file and
 prints how the sideways error went.
+
+## Following a path with MPC
+
+LQR works out one turn rate as if any turn rate could be had, and the
+follower clips it to the 6.2 deg/s there is. Model predictive control (MPC)
+asks the same question with the limits as part of it
+(`src/control/path_mpc.hpp` has the maths and the solver):
+
+```bash
+./build/kobuki_drive_cmd follow mpc 15   # MPC steers the paths that follow; the nose
+                                         #   stays within 15 degrees of the path
+./build/kobuki_drive_cmd follow lqr      # back to LQR
+./build/kobuki_drive_cmd follow          # says which
+```
+
+- **The same model, weights and cost as the LQR.** `lqr 0.02 20` sets the
+  weights for both, so the two can be compared on the same path.
+- **A plan, made again on every packet.** MPC chooses the turn rates for the
+  next 30 steps of 0.2 s (6 s) that make the cost smallest, sends the first,
+  and plans again 20 ms later from where the robot then is.
+- **The limits are in the plan.** The turn rate there is: never exceeded.
+  How far the nose may swing off the path's direction (`SWING_DEG`, 1 to 80,
+  40 unless said): held, except that a robot already pointing further off
+  than that is allowed the time that turning back flat out takes. And the
+  path's curvature where the robot will be, so a bend that begins in 3 s is
+  already planned for.
+- **MPC is LQR that knows the limits.** What the drive costs after the 6 s
+  is priced with LQR's own cost-to-go, so when no limit is in the way the
+  two give the same turn rate. A test checks that.
+- **The solver is in this repository.** The plan is a quadratic program
+  with 30 unknowns and 120 limits. It is solved by a primal-dual interior
+  point method (Mehrotra's predictor-corrector) in about 6 to 13 iterations:
+  no library, no memory allocated, at most 30 iterations. A packet whose plan
+  is not finished is steered by the LQR law, and the path's summary counts
+  those (`fallbacks=`).
+- **Every stop of the drive program applies, unchanged.** MPC replaces only
+  the line that works out the turn rate. The wheel limits, the stops, the
+  watcher's "clear", waiting for the watcher and giving up when lost are the
+  same code for both controllers.
+
+In simulation (`extras/astra_drive/path_sim.sh mpc`, the same floor robot),
+a line 2 m long and 10 cm to the right with keen weights (`lqr 0.02 20`):
+
+| Steered by | Swing | Within 1 cm after | Past the line | Turn rate at its limit |
+| --- | --- | --- | --- | --- |
+| LQR | 24.7 degrees | 31 cm (8.9 s) | 1.8 mm | 4.1 s |
+| MPC, swing up to 40 | 24.4 degrees | 31 cm (8.9 s) | 1.9 mm | 4.0 s |
+| MPC, swing up to 15 | 15.0 degrees | 40 cm (11.2 s) | 1.0 mm | 2.5 s |
+
+![Sideways error, heading and turn rate for LQR and MPC on the same line, simulated](docs/mpc_vs_lqr_sim.png)
+
+Without a swing limit MPC drives almost exactly like the clipped LQR here.
+At 6.2 deg/s and 3.75 cm/s the clipped LQR is already close to the best
+there is, and the same holds on the line, arc, line path. The difference
+shows further from the path: from 20 cm off with the same weights, LQR is
+at the turn limit for 11 s, reaches 1 cm after 59 cm and passes the line by
+12 mm; MPC reaches 1 cm after 40 cm and passes it by 8 mm. What MPC adds on
+every path is the swing limit as a number that is held. On 2026-12-27 a
+cabinet and a couch beside the path stopped the LQR drives that swung 18
+and 27 degrees.
+
+Working out one turn rate takes 0.07 ms typically and 1 ms at most on the
+build machine (a 2.1 GHz Xeon), in a control period of 20 ms. It has not
+been measured on the robot's Celeron yet: `path_sim.sh mpc` run there prints
+it, and so does every path's summary (`step_us=mean/max`).
+
+MPC has not been driven on the real robot yet.
+
+## The drive log as data
+
+`kobuki_drive --log FILE` writes one row per packet from the base (50 a
+second) while the robot is driving or coming to rest. `drive.sh start`
+keeps the log of the previous start under `~/tools/drive/logs/`. The
+columns, for anyone fitting a model of how the robot moves:
+
+| Columns | What |
+| --- | --- |
+| `t_s`, `base_ms` | this computer's clock since the program started, and the base's own |
+| `move`, `kind` | which move, and `f` forward, `t` turn, `m` by hand, `p` path |
+| `cmd_speed_mm_s`, `cmd_radius_mm` | the command as sent on the wire |
+| `v_target_mm_s`, `w_target_deg_s`, `v_asked_mm_s`, `w_asked_deg_s` | what the controller wanted, before the wheel speed correction |
+| `left_encoder`, `right_encoder`, `left_pwm`, `right_pwm` | raw from the base |
+| `left_mm_s`, `right_mm_s` | wheel speeds from the encoders |
+| `gyro_heading_deg`, `gyro_rate_deg_s`, `encoder_heading_deg` | heading and turn rate, gyro offset removed |
+| `x_mm`, `y_mm` | where the robot thinks it is since the program started (wheels and gyro) |
+| `battery_dv`, `left_10ma`, `right_10ma` | battery in tenths of a volt, motor currents in 10 mA |
+| `nearest_mm`, `left_room_mm`, `right_room_mm` | what the obstacle watcher reported |
+| `fault_bits`, `state` | bumper, cliff and so on; `r` driving, `w` stopped and waiting for the watcher, `z` sending zero |
+| `cross_track_mm`, `along_mm`, `heading_error_deg` | following a path: the errors the controller saw |
+| `follower`, `plan_iterations`, `step_us` | `l` LQR or `m` MPC, solver iterations (negative: LQR steered that packet), time to work out the turn rate |
+
+Why a move stopped is in the program's output (`drive.log`), by move number.
 
 ## Run on the robot
 
