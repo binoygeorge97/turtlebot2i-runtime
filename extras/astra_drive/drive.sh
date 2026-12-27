@@ -57,6 +57,7 @@ PORT=47800       # the watcher tells the drive program here
 CMD_PORT=47801   # and the drive program takes requests here
 BUDGET_S=${BUDGET_S:-60}   # seconds of motion per start; a 1.2 m path takes 33
 mkdir -p $D
+PATH_LOG=$(dirname "$0")/path_log.py; [ -f "$PATH_LOG" ] || PATH_LOG=~/tools/path_log.py
 watcher_pid() { pgrep -x astra_guard; }
 # -o: the oldest one. The stop guard is a child with the same name, and a
 # pipe through head would always succeed, running or not.
@@ -115,24 +116,24 @@ case "$1" in
       num "$2" && num "$OFFSET" || { echo "give whole numbers: line CM [OFFSET_CM]"; exit 2; }
       [ "$2" -ge 10 ] && [ "$2" -le 200 ] || { echo "a line is 10..200 cm"; exit 2; }
       [ "$OFFSET" -ge -20 ] && [ "$OFFSET" -le 20 ] || { echo "the offset is -20..20 cm"; exit 2; }
-      ask --timeout 150 $WAIT line "$(m "$2")" "$(m "$OFFSET")"
+      ask --timeout 150 $WAIT line "$(m "$2")" "$(m "$OFFSET")" | tee $D/answer.txt; RC=${PIPESTATUS[0]}
     elif [ "$1" = arc ]; then
       num "$2" && num "$3" || { echo "give whole numbers: arc RADIUS_CM DEG"; exit 2; }
-      ask --timeout 150 $WAIT arc "$(m "$2")" "$3"
+      ask --timeout 150 $WAIT arc "$(m "$2")" "$3" | tee $D/answer.txt; RC=${PIPESTATUS[0]}
     else
       echo "then line CM | then arc RADIUS_CM DEG"; exit 2
     fi
-    RC=$?
     [ $RC = 3 ] && echo "NOT MOVING: the drive program is not running (drive.sh start)"
     [ -e $STOP ] && rm -f $ARMED
-    if [ -z "$WAIT" ]; then
+    # A path that ran and ended (not a refusal): how the sideways error went.
+    if grep -q "^done\|^stopped" $D/answer.txt; then
       sleep 1   # the log is written once the robot is at rest
-      python3 "$(dirname "$0")/path_log.py" $D/drive.csv 2>/dev/null || python3 ~/tools/path_log.py $D/drive.csv
+      python3 $PATH_LOG $D/drive.csv
       grep "path waiting\|path carries on" $D/drive.log | tail -6
     fi
     exit $RC
     ;;
-  pathlog) python3 "$(dirname "$0")/path_log.py" $D/drive.csv --rows 2>/dev/null || python3 ~/tools/path_log.py $D/drive.csv --rows ;;
+  pathlog) python3 $PATH_LOG $D/drive.csv --rows ;;
   fwd|go|left|right)
     AMOUNT=$2
     case "$AMOUNT" in ''|*[!0-9]*) echo "give a whole number"; exit 2;; esac
