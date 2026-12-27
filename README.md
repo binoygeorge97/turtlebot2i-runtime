@@ -343,8 +343,50 @@ In simulation (`extras/astra_drive/path_sim.sh`, the same floor robot as
 above) a line laid 10 cm to the left is reached within 1 cm after 43 cm of
 travel, passed by 2 mm, and the robot ends 1.210 m ahead and 0.104 m to the
 left by the simulator's truth, heading 0.1 degrees. The line, arc, line path
-above ends within 1 cm and 0.4 degrees of where it should. Not yet driven on
-the real robot.
+above ends within 1 cm and 0.4 degrees of where it should.
+
+`kobuki_drive_cmd lqr 0.02 20` (or `drive.sh lqr 20 20`, in millimetres)
+changes the two tolerances for the paths that follow, without a restart;
+alone, `lqr` prints them and the gains they give.
+
+On the real robot (2026-12-27, lab floor, every figure by the robot's own
+wheels and gyro; no tape measurement was taken):
+
+| Run | Result |
+| --- | --- |
+| Wheels up, `line 1.0 0.05` | 5 cm sideways error to 0.0 mm, heading swing 9.0 degrees, no faults |
+| `line 1.0` | within 1 mm of the line throughout, heading within 0.3 degrees; the encoders alone would have been 0.6 degrees off |
+| `line 2.0 -0.10` | swing 17.7 degrees, within 1 cm after 46 cm (12.6 s), past the line by 1.0 mm, ended 0.8 mm and 0.04 degrees off |
+| `line 0.3`, `arc 1.0 -45`, `line 0.3` | turned 44.7 degrees, ended 1.217 m ahead and 0.503 m right (planned 1.22 and 0.51), sideways error under 1 mm |
+
+The simulation, run before each drive, had said 16.6 degrees and 46 cm
+(12.6 s) for the 2 m line. The same line with three settings of the weights:
+
+| `lqr` | Swing | Within 1 cm after | Turn rate at its limit | Simulation said |
+| --- | --- | --- | --- | --- |
+| 0.10 20 (gentle) | 11.4 degrees | 84 cm (22.4 s) | 0.3 s | 10.6 degrees, 82 cm |
+| 0.05 20 (as started) | 17.7 degrees | 46 cm (12.6 s) | 1.9 s | 16.6 degrees, 46 cm |
+| 0.02 20 (keen) | 26.6 degrees | 30 cm (8.5 s) | 3.9 s | 24.7 degrees, 31 cm |
+
+![Sideways error and heading for the three settings, robot against simulation](docs/lqr_weights_real_vs_sim.png)
+
+What those drives showed that is not LQR's doing:
+
+- **The side check follows the robot's nose, not the path.** The watcher
+  reports the room on each side of where the camera points. Steering onto a
+  line swings the robot by 11 to 27 degrees, and then something beside the
+  path is "on the centreline": a cabinet 25 cm off stopped a line 10 cm to
+  the left after 34 cm, and a couch 27.5 cm off stopped the keen setting
+  after 13 cm. Both stops were correct by the rule as it is. A path with a
+  swing needs that much more room on the side it swings to, or weights that
+  swing less. The check itself is unchanged.
+- **Dark carpet.** Two runs paused for an instant when the watcher lost the
+  floor and carried on by themselves; one start was refused for the same
+  reason and worked at the second try.
+- **Wheels and gyro disagree.** On the 2 m line the encoders say the robot
+  ended 2.0 degrees from where the gyro says. The follower goes by the gyro.
+  Which one is right decides where the robot really ended, by up to a few
+  centimetres, and only a measurement on the floor can tell.
 
 `extras/astra_drive/path_log.py` reads the drive program's `--log` file and
 prints how the sideways error went.
