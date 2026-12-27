@@ -1,11 +1,11 @@
 #!/bin/bash
-# Simulated runs only: following a path with LQR ("line" and "arc" requests)
+# Simulated runs only: following a path with LQR or MPC ("line" and "arc" requests)
 # through kobuki_drive against fake_kobuki and a fake obstacle watcher. No
 # robot, no camera. Needs only Python besides the build, so it runs on the
 # robot's computer too: it never opens the real port.
 #
 #   path_sim.sh           all scenarios
-#   path_sim.sh line      just the one named (line, curve, weights, stops, refusals)
+#   path_sim.sh line      just the one named (line, curve, weights, mpc, stops, refusals)
 #
 # B = the runtime's build folder (default: the robot's layout).
 # KEEP=1 keeps the working folder with the logs and prints where it is.
@@ -104,6 +104,32 @@ weights() {
   end
 }
 
+mpc() {
+  title "mpc a: the same line (10 cm to the right, 2 m) with keen weights: LQR, MPC, MPC with the swing held to 15 degrees"
+  world "$FLOOR" "" "--budget-s 400 --log $W/mpc.csv"
+  c lqr 0.02 20; c follow
+  for HOW in "lqr" "mpc" "mpc 15"; do
+    c follow $HOW; c line 2.0 -0.10; python3 $HERE/path_log.py $W/mpc.csv
+  done
+  title "mpc b: what 'follow' refuses"
+  c follow pid; c follow mpc 0; c follow mpc 90; c follow lqr 15
+  ( sleep 1; echo "> (while following) follow lqr"; $B/kobuki_drive_cmd --port $DP follow lqr | sed 's/^/  /' ) &
+  c line 0.2; wait $!
+  end
+  title "mpc c: the curve, steered by MPC from the start (--follow mpc)"
+  echo "  should end about 1.22 m ahead, 0.51 m to the right, heading -45"
+  world "$FLOOR" "" "--budget-s 200 --follow mpc --log $W/mpc_curve.csv"
+  c --no-wait line 0.3; c --no-wait arc 1.0 -45; c line 0.3; truth
+  python3 $HERE/path_log.py $W/mpc_curve.csv
+  end
+  title "mpc d: the stops are the same with MPC: the watcher loses the floor for 2 s, then a bumper"
+  world "$FLOOR --bump-at 20" "--block-at 8 --clear-at 10" "--budget-s 200 --follow mpc --mpc-swing 15 --log $W/mpc_stop.csv"
+  c line 1.2 0.10; grep "path waiting\|path carries on" $W/drive.out | sed 's/^/  /'
+  c line 0.5; sleep 0.5; c clear; c status
+  echo "  log columns: $(head -1 $W/mpc_stop.csv | tr ',' ' ' | wc -w), rows by state: $(tail -n +2 $W/mpc_stop.csv | awk -F, '{n[$32]++} END {for (k in n) printf "%s=%d ", k, n[k]}')"
+  end
+}
+
 refusals() {
   title "refusals a: what is not a path this robot follows"
   world "$FLOOR" "" "--budget-s 200"
@@ -117,8 +143,8 @@ refusals() {
 }
 
 case "$1" in
-  '') line; curve; weights; stops; refusals ;;
-  line|curve|weights|stops|refusals) "$1" ;;
+  '') line; curve; weights; mpc; stops; refusals ;;
+  line|curve|weights|mpc|stops|refusals) "$1" ;;
   *) sed -n '2,12p' "$0"; exit 2 ;;
 esac
 sleep 0.3

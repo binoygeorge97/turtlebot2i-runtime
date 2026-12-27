@@ -51,6 +51,14 @@
 //   * It corrects only what it can measure. The position estimate drifts with
 //     the wheels and the gyro, and nothing here looks at the room.
 //
+// A second controller can steer in LQR's place: model predictive control
+// (control/path_mpc.hpp). It has the same model, the same weights and the
+// same cost, but plans a few seconds ahead with the turn rate limit, a limit
+// on how far the nose may swing off the path, and the path's coming bends
+// written into the plan. Everything else in this class (the position
+// estimate, the wheel limits, giving up when lost, coming to rest at the
+// end) is the same for both, so the two can be compared on the same path.
+//
 // The output goes through DriveCorrector like any other velocity request.
 // Pure: no I/O, no clock. Stops for safety are not decided here; whoever
 // owns the port calls abort().
@@ -62,33 +70,17 @@
 #include <cstdint>
 #include <optional>
 
+#include "control/path_lqr.hpp"
+#include "control/path_mpc.hpp"
+
 namespace tb::control {
 
-// ---- The LQR gain for the model above --------------------------------------------
-
-struct LqrWeights {
-    double q_y = 0.0;    // per m^2
-    double q_th = 0.0;   // per rad^2
-    double r = 1.0;      // per (rad/s)^2
-};
-
-struct LqrGain {
-    double k_y = 0.0;    // (rad/s) per m
-    double k_th = 0.0;   // (rad/s) per rad
-    int iterations = 0;
-    bool converged = false;
-};
-
-// Discrete-time LQR for one control step of dt_s: the model is sampled, and
-// the Riccati equation iterated until it stops changing.
-LqrGain solve_path_lqr(double v_m_s, double curvature_per_m, double dt_s,
-                       const LqrWeights& weights) noexcept;
-
-// The continuous-time answer, in closed form. Used to check the iteration.
-LqrGain path_lqr_closed_form(double v_m_s, double curvature_per_m,
-                             const LqrWeights& weights) noexcept;
-
 // ---- The follower ----------------------------------------------------------------
+
+enum class PathController : std::uint8_t {
+    Lqr,   // turn rate = -k_y * sideways - k_th * heading, clipped
+    Mpc,   // the first turn rate of a plan over the next seconds
+};
 
 struct PathConfig {
     // Each wheel stays in this range while following. The forward speed is
@@ -115,6 +107,9 @@ struct PathConfig {
     // some left to correct with.
     double arc_share = 0.6;
     double max_arc_deg = 180.0;
+
+    PathController controller = PathController::Lqr;
+    MpcConfig mpc{};
 };
 
 struct PathInput {
@@ -148,6 +143,12 @@ struct PathReport {
     double turned_deg = 0.0;
     double seconds = 0.0;
     int segments = 0;
+    PathController controller = PathController::Lqr;
+    double largest_swing_deg = 0.0;   // biggest heading error on the way (size)
+    // Only with MPC:
+    int mpc_plans = 0;             // packets steered by a plan
+    int mpc_fallbacks = 0;         // packets where the solver did not finish; LQR steered
+    int mpc_most_iterations = 0;   // the most any plan took
 };
 
 class PathFollower {
@@ -179,6 +180,17 @@ public:
     double heading_tolerance_deg() const noexcept { return config_.heading_tolerance_deg; }
     // The gains these give on a path of the given curvature.
     LqrGain gain_for(double curvature_per_m) const noexcept;
+
+    // Which controller steers, and how far MPC lets the nose swing off the
+    // path's direction (1 to 80 degrees). Only between paths, like the above.
+    bool set_controller(PathController controller) noexcept;
+    bool set_max_swing_deg(double degrees) noexcept;
+    PathController controller() const noexcept { return config_.controller; }
+    double max_swing_deg() const noexcept { return mpc_.config().max_swing_deg; }
+    // The plan MPC made in the last update(), and what making it took.
+    const PathMpc& mpc() const noexcept { return mpc_; }
+    int mpc_iterations() const noexcept { return mpc_iterations_; }
+    bool mpc_fell_back() const noexcept { return mpc_fell_back_; }
 
     // Stop planning now. The caller is expected to be sending zero already.
     void abort() noexcept;
@@ -224,6 +236,7 @@ private:
 
     Add add(double length_m, double curvature, double offset_m) noexcept;
     void project() noexcept;
+    double curvature_at(double along_m) const noexcept;
     void finish(PathEnd end) noexcept;
     void set_weights() noexcept;
 
@@ -255,8 +268,16 @@ private:
     double e_y_ = 0.0;
     double e_th_ = 0.0;        // rad
     double largest_e_y_ = 0.0;
+    double largest_e_th_ = 0.0;
     LqrGain gain_{};
     bool limited_ = false;
+
+    PathMpc mpc_;
+    int mpc_iterations_ = 0;
+    bool mpc_fell_back_ = false;
+    int mpc_plans_ = 0;
+    int mpc_fallbacks_ = 0;
+    int mpc_most_iterations_ = 0;
 
     double elapsed_ = 0.0;
     double time_limit_ = 0.0;

@@ -31,7 +31,8 @@ LqrGain path_lqr_closed_form(double v, double curvature, const LqrWeights& w) no
     return g;
 }
 
-LqrGain solve_path_lqr(double v, double curvature, double dt, const LqrWeights& w) noexcept {
+LqrGain solve_path_lqr(double v, double curvature, double dt, const LqrWeights& w,
+                       LqrCostToGo* cost_to_go) noexcept {
     LqrGain g;
     if (!(v > 0.0) || !(dt > 0.0) || !(w.r > 0.0) || !(w.q_y > 0.0) || w.q_th < 0.0) return g;
 
@@ -78,12 +79,13 @@ LqrGain solve_path_lqr(double v, double curvature, double dt, const LqrWeights& 
             break;
         }
     }
+    if (cost_to_go != nullptr) *cost_to_go = {.p11 = p11, .p12 = p12, .p22 = p22};
     return g;
 }
 
 // ---- The follower ------------------------------------------------------------------
 
-PathFollower::PathFollower(PathConfig config) noexcept : config_(config) {
+PathFollower::PathFollower(PathConfig config) noexcept : config_(config), mpc_(config.mpc) {
     const double spread = config_.wheel_max_m_s - config_.wheel_min_m_s;
     if (config_.wheel_min_m_s > 0.0 && spread > 0.0) {
         speed_ = 0.5 * (config_.wheel_max_m_s + config_.wheel_min_m_s);
@@ -109,6 +111,17 @@ bool PathFollower::set_tolerances(double y_tolerance_m, double heading_tolerance
     config_.heading_tolerance_deg = heading_tolerance_deg;
     set_weights();
     return true;
+}
+
+bool PathFollower::set_controller(PathController controller) noexcept {
+    if (phase_ != Phase::Idle) return false;
+    config_.controller = controller;
+    return true;
+}
+
+bool PathFollower::set_max_swing_deg(double degrees) noexcept {
+    if (phase_ != Phase::Idle) return false;
+    return mpc_.set_max_swing_deg(degrees);
 }
 
 LqrGain PathFollower::gain_for(double curvature_per_m) const noexcept {
@@ -155,7 +168,12 @@ PathFollower::Add PathFollower::add(double length, double curvature, double offs
         e_y_ = -offset;
         e_th_ = 0.0;
         largest_e_y_ = 0.0;
+        largest_e_th_ = 0.0;
         limited_ = false;
+        mpc_.reset();
+        mpc_iterations_ = 0;
+        mpc_fell_back_ = false;
+        mpc_plans_ = mpc_fallbacks_ = mpc_most_iterations_ = 0;
         elapsed_ = 0.0;
         rest_time_ = settle_time_ = 0.0;
         forced_end_.reset();
@@ -241,6 +259,13 @@ void PathFollower::project() noexcept {
     }
 }
 
+// The path's curvature that far along it. Past the end it is the last piece's.
+double PathFollower::curvature_at(double along_m) const noexcept {
+    std::size_t i = current_;
+    while (i + 1 < count_ && along_m > segments_[i].s0 + segments_[i].length) ++i;
+    return segments_[i].curvature;
+}
+
 void PathFollower::finish(PathEnd end) noexcept {
     PathReport r;
     r.end = end;
@@ -254,6 +279,11 @@ void PathFollower::finish(PathEnd end) noexcept {
     r.turned_deg = th_ * kDegPerRad;
     r.seconds = elapsed_;
     r.segments = added_;
+    r.controller = config_.controller;
+    r.largest_swing_deg = largest_e_th_ * kDegPerRad;
+    r.mpc_plans = mpc_plans_;
+    r.mpc_fallbacks = mpc_fallbacks_;
+    r.mpc_most_iterations = mpc_most_iterations_;
     report_ = r;
     phase_ = Phase::Idle;
     forced_end_.reset();
@@ -297,6 +327,7 @@ PathOutput PathFollower::update(const PathInput& input) noexcept {
     }
 
     largest_e_y_ = std::max(largest_e_y_, std::abs(e_y_));
+    largest_e_th_ = std::max(largest_e_th_, std::abs(e_th_));
     const auto settle = [&](std::optional<PathEnd> forced) {
         forced_end_ = forced;
         phase_ = Phase::Settling;
@@ -310,6 +341,29 @@ PathOutput PathFollower::update(const PathInput& input) noexcept {
     if (elapsed_ > time_limit_) return settle(PathEnd::TimedOut);
     // Zero is sent a little early: the wheels roll on for a moment.
     if (total_length_ - along_ <= speed_ * config_.stop_lag_s) return settle(std::nullopt);
+
+    mpc_iterations_ = 0;
+    mpc_fell_back_ = false;
+    if (config_.controller == PathController::Mpc) {
+        // Plan the next seconds. The path's curvature is taken where the
+        // robot will be in the middle of each planned step.
+        std::array<double, PathMpc::kMaxHorizon> curvature;
+        const int steps = mpc_.horizon();
+        const double stride = speed_ * mpc_.config().step_s;
+        for (int k = 0; k < steps; ++k) curvature[k] = curvature_at(along_ + (k + 0.5) * stride);
+        const MpcResult plan =
+            mpc_.solve(e_y_, e_th_, speed_, w_limit_, weights_, curvature.data());
+        mpc_iterations_ = plan.iterations;
+        mpc_most_iterations_ = std::max(mpc_most_iterations_, plan.iterations);
+        if (plan.converged) {
+            ++mpc_plans_;
+            limited_ = plan.at_limit;
+            return {.v_m_s = speed_, .w_rad_s = std::clamp(plan.w_rad_s, -w_limit_, w_limit_)};
+        }
+        // No plan in time: this packet is steered by the LQR law below.
+        mpc_fell_back_ = true;
+        ++mpc_fallbacks_;
+    }
 
     const Segment& s = segments_[current_];
     if (gain_for_ != current_) {

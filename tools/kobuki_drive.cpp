@@ -31,6 +31,8 @@
 //   lqr [Y_TOL HEADING_TOL]   what LQR counts as a large error from now on, in
 //                  metres and degrees (as --lqr-y-tol, --lqr-heading-tol); alone
 //                  it says what they are, and the gains they give on a line
+//   follow [lqr | mpc [SWING_DEG]]   which controller steers the paths from now
+//                  on (as --follow, --mpc-swing); alone it says which. See below
 //   stop           end the current move now
 //   status         one line about everything
 //   clear          allow moves again after a safety stop (the operator's call)
@@ -69,6 +71,16 @@
 // It also stops, and locks, when the robot is more than 0.40 m or 80 degrees
 // off the path. --lqr-y-tol and --lqr-heading-tol set what LQR counts as a
 // large error (0.05 m, 20 degrees): smaller is keener.
+//
+// Two controllers can steer along a path. LQR is the one described above.
+// MPC (control/path_mpc.hpp, "follow mpc") has the same model, the same
+// weights and the same cost, but plans the next 6 s again on every packet
+// with the limits written into the plan: the turn rate there is, and how far
+// the nose may swing off the path's direction (SWING_DEG, 1 to 80, 40 unless
+// said). It also sees the path's bends coming. Nothing else changes: the
+// same wheel limits, the same stops, the same waiting for the watcher. If
+// the plan is not ready in time for a packet, LQR steers that packet, and
+// the path's summary counts how often that happened.
 //
 // Limits that cannot be changed from the command line:
 //   speed     at most 0.10 m/s at the wheel, on the wire too  (kMaxSpeed)
@@ -335,7 +347,28 @@ struct LogRow {
     float w_asked_deg_s;
     float cross_track_mm;  // following a path: sideways error (+ is left of it), else 0
     float along_mm;        // ... and how far along the path
+    // For learning how the robot moves from these logs:
+    float x_mm;            // where the robot thinks it is, in the frame it stood in when
+    float y_mm;            //   this program started (x ahead, y left); wheels and gyro
+    float gyro_rate_deg_s; // turn rate by the gyro, offset removed
+    std::uint8_t battery_dv;      // battery, tenths of a volt
+    std::uint8_t left_10ma;       // motor currents, 10 mA units (0 if not streamed)
+    std::uint8_t right_10ma;
+    std::uint16_t fault_bits;     // FaultBits active in this packet (bumper, cliff, ...)
+    char state;            // 'r' driving, 'w' stopped and waiting for the watcher, 'z' sending zero
+    char follower;         // following a path: 'l' LQR, 'm' MPC; else '-'
+    std::int16_t plan_iterations;  // MPC: solver iterations in this packet, negative if it
+                                   //   did not finish and LQR steered
+    std::uint16_t step_us;         // following a path: what working out the turn rate took
 };
+constexpr char kLogHeader[] =
+    "t_s,move,kind,base_ms,cmd_speed_mm_s,cmd_radius_mm,left_encoder,"
+    "right_encoder,left_pwm,right_pwm,v_target_mm_s,w_target_deg_s,"
+    "left_mm_s,right_mm_s,gyro_heading_deg,encoder_heading_deg,"
+    "heading_error_deg,nearest_mm,left_room_mm,right_room_mm,"
+    "v_asked_mm_s,w_asked_deg_s,cross_track_mm,along_mm,"
+    "x_mm,y_mm,gyro_rate_deg_s,battery_dv,left_10ma,right_10ma,"
+    "fault_bits,state,follower,plan_iterations,step_us\n";
 // Rows are kept in memory and written out whenever the robot comes to rest,
 // so the file is never touched in the middle of a drive. A move is short; a
 // person steering can use the whole motion budget in one go.
@@ -347,7 +380,8 @@ constexpr std::size_t kLogRowsSpare = 1024;
                  "usage: %s --port PATH (--wheels-off-floor | --on-floor) "
                  "(--clear-port N | --no-watcher) [--cmd-port N] [--side-min M] "
                  "[--stop-file PATH] [--armed-file PATH] [--budget-s S] [--speed M_PER_S] "
-                 "[--lqr-y-tol M] [--lqr-heading-tol DEG] [--log FILE]\n"
+                 "[--lqr-y-tol M] [--lqr-heading-tol DEG] [--follow lqr|mpc] [--mpc-swing DEG] "
+                 "[--log FILE]\n"
                  "  speed is capped at %.2f m/s, the budget at %.0f s\n",
                  argv0, kMaxSpeed, kMaxBudgetS);
     std::exit(2);
@@ -370,6 +404,8 @@ int main(int argc, char** argv) {
     double speed = 0.05;
     double lqr_y_tol = 0.05;
     double lqr_heading_tol = 20.0;
+    std::string follow = "lqr";
+    double mpc_swing = 40.0;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--port" && i + 1 < argc) port_path = argv[++i];
@@ -385,6 +421,8 @@ int main(int argc, char** argv) {
         else if (arg == "--speed" && i + 1 < argc) speed = std::atof(argv[++i]);
         else if (arg == "--lqr-y-tol" && i + 1 < argc) lqr_y_tol = std::atof(argv[++i]);
         else if (arg == "--lqr-heading-tol" && i + 1 < argc) lqr_heading_tol = std::atof(argv[++i]);
+        else if (arg == "--follow" && i + 1 < argc) follow = argv[++i];
+        else if (arg == "--mpc-swing" && i + 1 < argc) mpc_swing = std::atof(argv[++i]);
         else if (arg == "--log" && i + 1 < argc) log_path = argv[++i];
         else usage(argv[0]);
     }
@@ -420,6 +458,10 @@ int main(int argc, char** argv) {
         lqr_heading_tol > 90.0) {
         std::fprintf(stderr, "refusing: --lqr-y-tol must be in [0.005, 0.5] m and "
                              "--lqr-heading-tol in [2, 90] degrees\n");
+        return 2;
+    }
+    if ((follow != "lqr" && follow != "mpc") || !(mpc_swing >= 1.0) || mpc_swing > 80.0) {
+        std::fprintf(stderr, "refusing: --follow is lqr or mpc, and --mpc-swing is in [1, 80] degrees\n");
         return 2;
     }
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -483,7 +525,17 @@ int main(int argc, char** argv) {
     path_config.y_tolerance_m = lqr_y_tol;
     path_config.heading_tolerance_deg = lqr_heading_tol;
     path_config.max_length_m = kMaxPathM;
+    path_config.controller = follow == "mpc" ? control::PathController::Mpc
+                                             : control::PathController::Lqr;
+    path_config.mpc.max_swing_deg = mpc_swing;
     control::PathFollower path(path_config);
+    int path_step_us = 0;                 // what the last path.update() took
+    int path_step_max_us = 0;             // ... and the most on this path
+    double path_step_sum_us = 0.0;
+    int path_steps = 0;
+    // Where the robot thinks it is since this program started, for the log.
+    double odo_x = 0.0, odo_y = 0.0, odo_heading_deg = 0.0, odo_distance = 0.0;
+    bool odo_started = false;
     bool path_waiting = false;            // stopped for the watcher, path kept
     core::TimeNs path_waiting_since = 0;
     int path_waits = 0;
@@ -516,6 +568,21 @@ int main(int argc, char** argv) {
     const std::size_t max_log_rows =
         static_cast<std::size_t>(budget_s) * kLogRowsPerSecond + kLogRowsSpare;
     if (!log_path.empty()) log_rows.reserve(max_log_rows);
+    // A log left by an older build has other columns: it is moved aside, not
+    // added to.
+    if (!log_path.empty() && file_exists(log_path)) {
+        char first[sizeof(kLogHeader) + 8] = {};
+        if (std::FILE* f = std::fopen(log_path.c_str(), "r")) {
+            if (std::fgets(first, sizeof(first), f) == nullptr) first[0] = '\0';
+            std::fclose(f);
+        }
+        if (std::string(first) != kLogHeader) {
+            const std::string aside = log_path + ".older-columns";
+            if (std::rename(log_path.c_str(), aside.c_str()) == 0) {
+                std::printf("the log had other columns: moved to %s\n", aside.c_str());
+            }
+        }
+    }
     bool log_header_needed = !log_path.empty() && !file_exists(log_path);
 
     constexpr std::uint8_t both_wheels = kobuki::wheel_drop::kLeft | kobuki::wheel_drop::kRight;
@@ -593,16 +660,12 @@ int main(int argc, char** argv) {
         if (log_path.empty() || log_rows.empty()) return;
         if (std::FILE* f = std::fopen(log_path.c_str(), "a")) {
             if (log_header_needed) {
-                std::fprintf(f, "t_s,move,kind,base_ms,cmd_speed_mm_s,cmd_radius_mm,left_encoder,"
-                                "right_encoder,left_pwm,right_pwm,v_target_mm_s,w_target_deg_s,"
-                                "left_mm_s,right_mm_s,gyro_heading_deg,encoder_heading_deg,"
-                                "heading_error_deg,nearest_mm,left_room_mm,right_room_mm,"
-                                "v_asked_mm_s,w_asked_deg_s,cross_track_mm,along_mm\n");
+                std::fputs(kLogHeader, f);
                 log_header_needed = false;
             }
             for (const LogRow& r : log_rows) {
                 std::fprintf(f, "%.3f,%u,%c,%u,%d,%d,%u,%u,%d,%d,%.1f,%.2f,%.1f,%.1f,%.2f,%.2f,%.2f,%u,%u,%u,"
-                                "%.1f,%.2f,%.1f,%.1f\n",
+                                "%.1f,%.2f,%.1f,%.1f,%.1f,%.1f,%.2f,%u,%u,%u,%u,%c,%c,%d,%u\n",
                              r.t_s, r.move_id, r.kind, r.base_ms, r.cmd_speed_mm_s, r.cmd_radius_mm,
                              r.left_encoder, r.right_encoder, r.left_pwm, r.right_pwm,
                              static_cast<double>(r.v_target_mm_s),
@@ -614,7 +677,10 @@ int main(int argc, char** argv) {
                              r.right_room_mm, static_cast<double>(r.v_asked_mm_s),
                              static_cast<double>(r.w_asked_deg_s),
                              static_cast<double>(r.cross_track_mm),
-                             static_cast<double>(r.along_mm));
+                             static_cast<double>(r.along_mm), static_cast<double>(r.x_mm),
+                             static_cast<double>(r.y_mm), static_cast<double>(r.gyro_rate_deg_s),
+                             r.battery_dv, r.left_10ma, r.right_10ma, r.fault_bits, r.state,
+                             r.follower, r.plan_iterations, r.step_us);
             }
             std::fclose(f);
         }
@@ -795,10 +861,17 @@ int main(int argc, char** argv) {
     // ---- Following a path ----
 
     auto path_summary = [&](const control::PathReport& r) {
+        const bool mpc = r.controller == control::PathController::Mpc;
         return format("length=%.3f along=%.3f cross_track=%+.4f heading_error=%+.2f "
-                      "largest_cross_track=%.4f at=(%.3f,%+.3f) turned=%+.1f time=%.1f pieces=%d",
+                      "largest_cross_track=%.4f at=(%.3f,%+.3f) turned=%+.1f time=%.1f pieces=%d "
+                      "by=%s largest_swing=%.1f step_us=%.0f/%d",
                       r.length_m, r.along_m, r.cross_track_m, r.heading_error_deg,
-                      r.largest_cross_track_m, r.x_m, r.y_m, r.turned_deg, r.seconds, r.segments) +
+                      r.largest_cross_track_m, r.x_m, r.y_m, r.turned_deg, r.seconds, r.segments,
+                      mpc ? "mpc" : "lqr", r.largest_swing_deg,
+                      path_steps > 0 ? path_step_sum_us / path_steps : 0.0, path_step_max_us) +
+               (mpc ? format(" plans=%d fallbacks=%d most_iterations=%d", r.mpc_plans,
+                             r.mpc_fallbacks, r.mpc_most_iterations)
+                    : std::string()) +
                (path_waits > 0 ? format(" waited_for_watcher=%d", path_waits) : std::string());
     };
 
@@ -849,13 +922,21 @@ int main(int argc, char** argv) {
                 drive.reset();
                 ++move_id;
                 path_waits = 0;
+                path_step_max_us = 0;
+                path_step_sum_us = 0.0;
+                path_steps = 0;
                 active_kind = control::MoveKind::Path;
                 waiters.assign(1, from);
                 std::printf("move %u: path, %s %.3f %+.3f, at %.4f m/s, turn rate up to %.1f deg/s, "
-                            "y_tol=%.3f heading_tol=%.1f\n",
+                            "y_tol=%.3f heading_tol=%.1f, steered by %s\n",
                             move_id, arc ? "arc" : "line", first, second, path.speed_m_s(),
                             path.turn_rate_limit_rad_s() * kDegPerRad, path.y_tolerance_m(),
-                            path.heading_tolerance_deg());
+                            path.heading_tolerance_deg(),
+                            path.controller() == control::PathController::Mpc
+                                ? format("mpc (swing up to %.1f deg, plans %.1f s ahead)",
+                                         path.max_swing_deg(),
+                                         path.mpc().horizon() * path.mpc().config().step_s).c_str()
+                                : "lqr");
                 return format("accepted %u", move_id);
             case control::PathFollower::Add::Extended:
                 if (waiters.size() < 8) waiters.push_back(from);
@@ -1051,6 +1132,40 @@ int main(int argc, char** argv) {
                     if (fields == 3) std::printf("%s\n", said.c_str());
                 }
                 commands.reply(from, said);
+            } else if (w == "follow") {
+                // Moves nothing: it only changes what steers the next path.
+                char which[16] = {};
+                double swing = 0.0;
+                const int given = std::sscanf(text.c_str(), "%*s %15s %lf", which, &swing);
+                const std::string name = which;
+                std::string said = "ok";
+                if (given >= 1) {
+                    const bool mpc = name == "mpc";
+                    if (path.active()) {
+                        said = "refused busy (the robot is following a path)";
+                    } else if ((!mpc && name != "lqr") || (given == 2 && !mpc) ||
+                               (given == 2 && !path.set_max_swing_deg(swing))) {
+                        said = "refused it is 'follow lqr' or 'follow mpc [SWING_DEG]', the swing "
+                               "in [1, 80] degrees";
+                    } else {
+                        (void)path.set_controller(mpc ? control::PathController::Mpc
+                                                      : control::PathController::Lqr);
+                    }
+                }
+                if (said == "ok") {
+                    const control::MpcConfig& c = path.mpc().config();
+                    said = path.controller() == control::PathController::Mpc
+                               ? format("ok follow=mpc swing=%.1f plans %d steps of %.2f s (%.1f s ahead), "
+                                        "y_tol=%.3f heading_tol=%.1f, turn rate up to %.1f deg/s",
+                                        path.max_swing_deg(), path.mpc().horizon(), c.step_s,
+                                        path.mpc().horizon() * c.step_s, path.y_tolerance_m(),
+                                        path.heading_tolerance_deg(),
+                                        path.turn_rate_limit_rad_s() * kDegPerRad)
+                               : format("ok follow=lqr y_tol=%.3f heading_tol=%.1f", path.y_tolerance_m(),
+                                        path.heading_tolerance_deg());
+                    if (given >= 1) std::printf("%s\n", said.c_str());
+                }
+                commands.reply(from, said);
             } else if (w == "stop" && fields == 1) {
                 if (motion.busy()) stop_move("stop asked for", false, now);
                 if (manual.active()) stop_manual("stop asked for", false, now);
@@ -1074,7 +1189,7 @@ int main(int argc, char** argv) {
                     format("status state=%s to_go=%.3f fault=[%s] blocked=[%s] heading_by=%s "
                            "heading_error=%+.2f gyro_offset=%+.3f battery=%.1fV used=%.1f/%.0fs "
                            "moves=%d watcher=%s nearest=%dmm left=%dmm right=%dmm sides=%s "
-                           "cross_track=%+.4f path_heading_error=%+.2f",
+                           "cross_track=%+.4f path_heading_error=%+.2f follow=%s",
                            manual.active() ? "manual"
                                : path.active() ? (path_waiting ? "path-waiting" : "path")
                                : motion.busy() ? kind_name(motion.kind()) : "idle",
@@ -1088,13 +1203,15 @@ int main(int argc, char** argv) {
                            m.nearest_mm, m.left_mm, m.right_mm,
                            clearance.has_sides() ? "yes" : "no",
                            path.active() ? path.cross_track_m() : 0.0,
-                           path.active() ? path.heading_error_deg() : 0.0));
+                           path.active() ? path.heading_error_deg() : 0.0,
+                           path.controller() == control::PathController::Mpc ? "mpc" : "lqr"));
             } else if (w == "quit" && fields == 1) {
                 commands.reply(from, "ok quitting");
                 quit = true;
             } else {
                 commands.reply(from, "refused unknown command (fwd M, turn DEG, vel M_PER_S DEG_PER_S, "
-                                     "line M [OFFSET_M], arc RADIUS_M DEG, lqr [Y_TOL_M HEADING_TOL_DEG], stop, status, clear, quit)");
+                                     "line M [OFFSET_M], arc RADIUS_M DEG, lqr [Y_TOL_M HEADING_TOL_DEG], "
+                                     "follow [lqr | mpc [SWING_DEG]], stop, status, clear, quit)");
             }
         }
         if (quit) break;
@@ -1114,6 +1231,21 @@ int main(int argc, char** argv) {
             in.gyro_ok = drive.gyro().calibrated() && drive.gyro().gyro_present();
             in.stationary = wheels.stationary();
             want = motion.update(in);
+
+            // Where the robot thinks it is: the distance just rolled, along
+            // the mean of the heading before and after.
+            {
+                const double heading = (in.gyro_ok && on_floor) ? in.gyro_heading_deg
+                                                                : in.encoder_heading_deg;
+                if (odo_started) {
+                    const double mid = 0.5 * (odo_heading_deg + heading) / kDegPerRad;
+                    odo_x += (in.distance_m - odo_distance) * std::cos(mid);
+                    odo_y += (in.distance_m - odo_distance) * std::sin(mid);
+                }
+                odo_heading_deg = heading;
+                odo_distance = in.distance_m;
+                odo_started = true;
+            }
 
             if (const auto report = motion.take_report()) {
                 const bool reached = report->end == control::MoveEnd::Reached;
@@ -1193,7 +1325,13 @@ int main(int argc, char** argv) {
                 along.heading_deg = (in.gyro_ok && on_floor) ? in.gyro_heading_deg
                                                              : in.encoder_heading_deg;
                 along.stationary = in.stationary;
+                const core::TimeNs before = core::now_ns();
                 const control::PathOutput steer = path.update(along);
+                path_step_us = static_cast<int>(
+                    std::min<core::TimeNs>((core::now_ns() - before) / 1000, 60000));
+                path_step_max_us = std::max(path_step_max_us, path_step_us);
+                path_step_sum_us += path_step_us;
+                ++path_steps;
                 want = {.v_m_s = steer.v_m_s, .w_rad_s = steer.w_rad_s};
                 if (path_waiting) want = {};   // stopped for the watcher; still knows where it is
                 if (const auto report = path.take_report()) {
@@ -1351,7 +1489,19 @@ int main(int argc, char** argv) {
                      m.nearest_mm, m.left_mm, m.right_mm, static_cast<float>(v_asked * 1000.0),
                      static_cast<float>(w_asked * kDegPerRad),
                      static_cast<float>(path.active() ? path.cross_track_m() * 1000.0 : 0.0),
-                     static_cast<float>(path.active() ? path.along_m() * 1000.0 : 0.0)});
+                     static_cast<float>(path.active() ? path.along_m() * 1000.0 : 0.0),
+                     static_cast<float>(odo_x * 1000.0), static_cast<float>(odo_y * 1000.0),
+                     static_cast<float>(drive.gyro().rate_deg_s()), last.basic.battery_decivolts,
+                     last.has_current ? last.current.left_10ma : std::uint8_t{0},
+                     last.has_current ? last.current.right_10ma : std::uint8_t{0},
+                     active_fault_bits(),
+                     !driving ? 'z' : (path.active() && path_waiting) ? 'w' : 'r',
+                     !path.active() ? '-'
+                         : path.controller() == control::PathController::Mpc ? 'm' : 'l',
+                     static_cast<std::int16_t>(!path.active() ? 0
+                                                   : path.mpc_fell_back() ? -path.mpc_iterations()
+                                                                          : path.mpc_iterations()),
+                     static_cast<std::uint16_t>(path.active() ? path_step_us : 0)});
             }
         }
         if (!motion.busy() && !manual.active() && !path.active() && now >= zero_until) write_log();

@@ -21,6 +21,11 @@
 #                             that follow: sideways 5..500 mm, heading 2..90 degrees.
 #                             Smaller is keener. 50 20 is what it starts with. Alone,
 #                             it says what they are now. Moves nothing
+#   drive.sh follow [lqr | mpc [SWING_DEG]]   which controller steers the paths that
+#                             follow. mpc plans 6 s ahead with the turn rate limit in
+#                             the plan, and keeps the nose within SWING_DEG of the
+#                             path's direction (1..80, 40 unless said). Same weights
+#                             as lqr. Alone, it says which it is now. Moves nothing
 #   drive.sh left DEG         turn left, at most 30 degrees
 #   drive.sh right DEG        turn right, at most 30 degrees
 #   drive.sh stop             end the current move now
@@ -88,10 +93,14 @@ case "$1" in
     watcher_pid >/dev/null || { echo "WATCHER DID NOT START"; exit 1; }
     if drive_pid >/dev/null; then echo "drive program already running"; else
       PLACE="--on-floor"; [ "$WHERE" = up ] && PLACE="--wheels-off-floor"
+      # Every start's log is kept: the drives are also data for a model of the robot.
+      mkdir -p $D/logs; STAMP=$(date +%Y%m%d_%H%M%S)
+      [ -s $D/drive.csv ] && mv $D/drive.csv $D/logs/drive_$STAMP.csv
+      [ -s $D/drive.log ] && cp $D/drive.log $D/logs/drive_$STAMP.log
       rm -f $D/drive.csv
       setsid nohup $B/kobuki_drive --port /dev/ttyUSB0 $PLACE --clear-port $PORT --cmd-port $CMD_PORT \
           --stop-file $STOP --armed-file $ARMED --budget-s $BUDGET_S --speed 0.05 \
-          --log $D/drive.csv > $D/drive.log 2>&1 < /dev/null &
+          --follow ${FOLLOW:-lqr} --log $D/drive.csv > $D/drive.log 2>&1 < /dev/null &
       sleep 2.5   # half a second of listening, then time at rest to measure the gyro
     fi
     cat $D/drive.log
@@ -143,6 +152,16 @@ case "$1" in
     case "$2$3" in ''|*[!0-9]*) echo "give whole numbers: lqr Y_MM HEADING_DEG"; exit 2;; esac
     [ -n "$3" ] || { echo "give both: lqr Y_MM HEADING_DEG"; exit 2; }
     ask lqr "$(echo "scale=3; $2/1000" | bc)" "$3"
+    ;;
+  follow)
+    case "$2" in
+      '') ask follow ;;
+      lqr) [ -z "$3" ] || { echo "follow lqr takes nothing more"; exit 2; }; ask follow lqr ;;
+      mpc)
+        case "$3" in *[!0-9]*) echo "give a whole number: follow mpc [SWING_DEG]"; exit 2;; esac
+        ask follow mpc $3 ;;
+      *) echo "follow lqr | follow mpc [SWING_DEG]"; exit 2 ;;
+    esac
     ;;
   fwd|go|left|right)
     AMOUNT=$2
