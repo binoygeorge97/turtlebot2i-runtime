@@ -40,7 +40,8 @@ if within is not None and abs(ey[0]) >= 10:
     print("    within 1 cm for good after %.1f s, %.0f mm along the path" % (t[within], along[within]))
 if crossed:
     print("    went past the line by at most %.1f mm" % max(abs(e) for e in crossed))
-print("  heading error: largest %.1f deg, end %+.2f deg" % (max(abs(e) for e in eth), eth[-1]))
+peak = max(range(len(eth)), key=lambda i: abs(eth[i]))
+print("  heading error: largest %.1f deg (after %.1f s), end %+.2f deg" % (abs(eth[peak]), t[peak], eth[-1]))
 print("  turn rate asked for: up to %.1f deg/s, and within 2%% of that for %.1f s" % (w_top, near_top))
 if moving:
     print("  wheels while moving: left %.0f to %.0f mm/s, right %.0f to %.0f mm/s (measured)" % (

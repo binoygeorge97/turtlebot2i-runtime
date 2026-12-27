@@ -251,6 +251,46 @@ TEST(path_abort_is_immediate_and_reports) {
     CHECK_NEAR(rig.path.to_go_m(), 0.3, 1e-9);
 }
 
+TEST(path_weights_can_be_changed_between_paths_but_not_during_one) {
+    IdealRig rig;
+    const LqrGain usual = rig.path.gain_for(0.0);
+    CHECK(!rig.path.set_tolerances(0.0, 20.0));
+    CHECK(!rig.path.set_tolerances(0.05, -1.0));
+    CHECK(!rig.path.set_tolerances(std::nan(""), 20.0));
+    CHECK(rig.path.set_tolerances(0.02, 20.0));           // sideways error matters more
+    const LqrGain keen = rig.path.gain_for(0.0);
+    CHECK(keen.k_y > 2.0 * usual.k_y);
+    CHECK(rig.path.add_line(1.0, 0.01) == PathFollower::Add::Started);
+    rig.tick();
+    CHECK_NEAR(rig.path.gain().k_y, keen.k_y, 1e-12);     // the path uses them
+    CHECK(!rig.path.set_tolerances(0.10, 20.0));          // not while following
+    CHECK_NEAR(rig.path.y_tolerance_m(), 0.02, 1e-12);
+    (void)rig.run();
+    CHECK(rig.path.set_tolerances(0.10, 20.0));
+    CHECK(rig.path.gain_for(0.0).k_y < usual.k_y);
+}
+
+TEST(path_keener_weights_reach_the_line_sooner_and_swing_further) {
+    double reached_at[3] = {};
+    double swing[3] = {};
+    const double tolerances[3] = {0.10, 0.05, 0.02};
+    for (int k = 0; k < 3; ++k) {
+        IdealRig rig;
+        CHECK(rig.path.set_tolerances(tolerances[k], 20.0));
+        CHECK(rig.path.add_line(2.0, 0.10) == PathFollower::Add::Started);
+        while (rig.path.active()) {
+            rig.tick();
+            if (std::abs(rig.y - 0.10) >= 0.01) reached_at[k] = rig.x;
+            swing[k] = std::max(swing[k], std::abs(rig.th) * kDegPerRad);
+            CHECK(rig.fastest_wheel <= 0.05 + 1e-9 && rig.slowest_wheel >= 0.025 - 1e-9);
+        }
+        CHECK_NEAR(rig.y, 0.10, 0.003);
+    }
+    CHECK(reached_at[0] > reached_at[1] + 0.10 && reached_at[1] > reached_at[2] + 0.05);
+    CHECK(swing[0] < swing[1] - 2.0 && swing[1] < swing[2] - 2.0);
+    CHECK(swing[2] < 41.0);
+}
+
 // ---- Against the simulated floor robot ---------------------------------------------
 
 namespace {

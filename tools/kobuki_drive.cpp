@@ -28,6 +28,9 @@
 //                  key is held). "vel 0 0" slows to a stop. See below.
 //   line METRES [OFFSET]   follow a straight line with LQR (see below)
 //   arc RADIUS DEGREES     follow an arc with LQR, + is to the left
+//   lqr [Y_TOL HEADING_TOL]   what LQR counts as a large error from now on, in
+//                  metres and degrees (as --lqr-y-tol, --lqr-heading-tol); alone
+//                  it says what they are, and the gains they give on a line
 //   stop           end the current move now
 //   status         one line about everything
 //   clear          allow moves again after a safety stop (the operator's call)
@@ -848,9 +851,11 @@ int main(int argc, char** argv) {
                 path_waits = 0;
                 active_kind = control::MoveKind::Path;
                 waiters.assign(1, from);
-                std::printf("move %u: path, %s %.3f %+.3f, at %.4f m/s, turn rate up to %.1f deg/s\n",
+                std::printf("move %u: path, %s %.3f %+.3f, at %.4f m/s, turn rate up to %.1f deg/s, "
+                            "y_tol=%.3f heading_tol=%.1f\n",
                             move_id, arc ? "arc" : "line", first, second, path.speed_m_s(),
-                            path.turn_rate_limit_rad_s() * kDegPerRad);
+                            path.turn_rate_limit_rad_s() * kDegPerRad, path.y_tolerance_m(),
+                            path.heading_tolerance_deg());
                 return format("accepted %u", move_id);
             case control::PathFollower::Add::Extended:
                 if (waiters.size() < 8) waiters.push_back(from);
@@ -1025,6 +1030,27 @@ int main(int argc, char** argv) {
                 commands.reply(from, try_path(false, amount, second, from, now));
             } else if (w == "arc" && fields == 3 && std::isfinite(amount) && std::isfinite(second)) {
                 commands.reply(from, try_path(true, amount, second, from, now));
+            } else if (w == "lqr" && (fields == 1 || fields == 3) && std::isfinite(amount) &&
+                       std::isfinite(second)) {
+                // Moves nothing: it only changes how the next path is steered.
+                std::string said = "ok";
+                if (fields == 3) {
+                    if (path.active()) {
+                        said = "refused busy (the robot is following a path)";
+                    } else if (!(amount >= 0.005) || amount > 0.5 || !(second >= 2.0) || second > 90.0 ||
+                               !path.set_tolerances(amount, second)) {
+                        said = "refused the first is in [0.005, 0.5] m and the second in [2, 90] degrees";
+                    }
+                }
+                if (said == "ok") {
+                    const control::LqrGain g = path.gain_for(0.0);
+                    said = format("ok lqr y_tol=%.3f heading_tol=%.1f gains on a line: k_y=%.2f (rad/s)/m "
+                                  "k_th=%.2f (rad/s)/rad, speed %.4f m/s, turn rate up to %.1f deg/s",
+                                  path.y_tolerance_m(), path.heading_tolerance_deg(), g.k_y, g.k_th,
+                                  path.speed_m_s(), path.turn_rate_limit_rad_s() * kDegPerRad);
+                    if (fields == 3) std::printf("%s\n", said.c_str());
+                }
+                commands.reply(from, said);
             } else if (w == "stop" && fields == 1) {
                 if (motion.busy()) stop_move("stop asked for", false, now);
                 if (manual.active()) stop_manual("stop asked for", false, now);
@@ -1068,7 +1094,7 @@ int main(int argc, char** argv) {
                 quit = true;
             } else {
                 commands.reply(from, "refused unknown command (fwd M, turn DEG, vel M_PER_S DEG_PER_S, "
-                                     "line M [OFFSET_M], arc RADIUS_M DEG, stop, status, clear, quit)");
+                                     "line M [OFFSET_M], arc RADIUS_M DEG, lqr [Y_TOL_M HEADING_TOL_DEG], stop, status, clear, quit)");
             }
         }
         if (quit) break;

@@ -171,6 +171,15 @@ public:
     // An arc of the given radius, turning by `degrees` (+ is left).
     Add add_arc(double radius_m, double degrees) noexcept;
 
+    // Change what LQR counts as a large error (see PathConfig). Smaller is
+    // keener. Only between paths; false while one is being followed, or for
+    // values that are not positive numbers.
+    bool set_tolerances(double y_tolerance_m, double heading_tolerance_deg) noexcept;
+    double y_tolerance_m() const noexcept { return config_.y_tolerance_m; }
+    double heading_tolerance_deg() const noexcept { return config_.heading_tolerance_deg; }
+    // The gains these give on a path of the given curvature.
+    LqrGain gain_for(double curvature_per_m) const noexcept;
+
     // Stop planning now. The caller is expected to be sending zero already.
     void abort() noexcept;
 
@@ -216,6 +225,7 @@ private:
     Add add(double length_m, double curvature, double offset_m) noexcept;
     void project() noexcept;
     void finish(PathEnd end) noexcept;
+    void set_weights() noexcept;
 
     PathConfig config_;
     double speed_ = 0.0;

@@ -5,7 +5,7 @@
 # robot's computer too: it never opens the real port.
 #
 #   path_sim.sh           all scenarios
-#   path_sim.sh line      just the one named (line, curve, stops, refusals)
+#   path_sim.sh line      just the one named (line, curve, weights, stops, refusals)
 #
 # B = the runtime's build folder (default: the robot's layout).
 # KEEP=1 keeps the working folder with the logs and prints where it is.
@@ -92,6 +92,18 @@ stops() {
   kill $WP; kill -INT $FP; wait 2>/dev/null
 }
 
+weights() {
+  title "weights: the same line (10 cm to the right, 1.5 m) with gentle, usual and keen weights"
+  world "$FLOOR" "" "--budget-s 300 --log $W/weights.csv"
+  c lqr; c lqr 0.001 20; c lqr 0.05
+  for SET in "0.10 20" "0.05 20" "0.02 20"; do
+    c lqr $SET; c line 1.5 -0.10; python3 $HERE/path_log.py $W/weights.csv
+  done
+  ( sleep 1; echo "> (while following) lqr 0.10 20"; $B/kobuki_drive_cmd --port $DP lqr 0.10 20 | sed 's/^/  /' ) &
+  c line 0.2; wait $!
+  end
+}
+
 refusals() {
   title "refusals a: what is not a path this robot follows"
   world "$FLOOR" "" "--budget-s 200"
@@ -105,8 +117,8 @@ refusals() {
 }
 
 case "$1" in
-  '') line; curve; stops; refusals ;;
-  line|curve|stops|refusals) "$1" ;;
+  '') line; curve; weights; stops; refusals ;;
+  line|curve|weights|stops|refusals) "$1" ;;
   *) sed -n '2,12p' "$0"; exit 2 ;;
 esac
 sleep 0.3

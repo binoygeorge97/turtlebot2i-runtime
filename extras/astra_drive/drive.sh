@@ -17,6 +17,10 @@
 #   drive.sh then line CM | then arc RADIUS_CM DEG    the same, but returns at once:
 #                             send the next piece before it ends and it is added on
 #   drive.sh pathlog          how the sideways error went on the last path
+#   drive.sh lqr [Y_MM HEADING_DEG]   what LQR counts as a large error, for the paths
+#                             that follow: sideways 5..500 mm, heading 2..90 degrees.
+#                             Smaller is keener. 50 20 is what it starts with. Alone,
+#                             it says what they are now. Moves nothing
 #   drive.sh left DEG         turn left, at most 30 degrees
 #   drive.sh right DEG        turn right, at most 30 degrees
 #   drive.sh stop             end the current move now
@@ -134,6 +138,12 @@ case "$1" in
     exit $RC
     ;;
   pathlog) python3 $PATH_LOG $D/drive.csv --rows ;;
+  lqr)
+    if [ -z "$2" ]; then ask lqr; exit $?; fi
+    case "$2$3" in ''|*[!0-9]*) echo "give whole numbers: lqr Y_MM HEADING_DEG"; exit 2;; esac
+    [ -n "$3" ] || { echo "give both: lqr Y_MM HEADING_DEG"; exit 2; }
+    ask lqr "$(echo "scale=3; $2/1000" | bc)" "$3"
+    ;;
   fwd|go|left|right)
     AMOUNT=$2
     case "$AMOUNT" in ''|*[!0-9]*) echo "give a whole number"; exit 2;; esac

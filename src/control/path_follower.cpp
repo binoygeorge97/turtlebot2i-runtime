@@ -88,11 +88,31 @@ PathFollower::PathFollower(PathConfig config) noexcept : config_(config) {
     if (config_.wheel_min_m_s > 0.0 && spread > 0.0) {
         speed_ = 0.5 * (config_.wheel_max_m_s + config_.wheel_min_m_s);
         w_limit_ = spread / kobuki::kWheelBaseM;
-        const double th = config_.heading_tolerance_deg * kRadPerDeg;
-        weights_.q_y = 1.0 / (config_.y_tolerance_m * config_.y_tolerance_m);
-        weights_.q_th = 1.0 / (th * th);
-        weights_.r = 1.0 / (w_limit_ * w_limit_);
+        set_weights();
     }
+}
+
+// Bryson's rule: each weight is 1 / (what counts as large)^2.
+void PathFollower::set_weights() noexcept {
+    const double th = config_.heading_tolerance_deg * kRadPerDeg;
+    weights_.q_y = 1.0 / (config_.y_tolerance_m * config_.y_tolerance_m);
+    weights_.q_th = 1.0 / (th * th);
+    weights_.r = 1.0 / (w_limit_ * w_limit_);
+    gain_for_ = kMaxSegments;
+}
+
+bool PathFollower::set_tolerances(double y_tolerance_m, double heading_tolerance_deg) noexcept {
+    if (phase_ != Phase::Idle || !(w_limit_ > 0.0)) return false;
+    if (!(y_tolerance_m > 0.0) || !(heading_tolerance_deg > 0.0)) return false;
+    if (!std::isfinite(y_tolerance_m) || !std::isfinite(heading_tolerance_deg)) return false;
+    config_.y_tolerance_m = y_tolerance_m;
+    config_.heading_tolerance_deg = heading_tolerance_deg;
+    set_weights();
+    return true;
+}
+
+LqrGain PathFollower::gain_for(double curvature_per_m) const noexcept {
+    return solve_path_lqr(speed_, curvature_per_m, config_.step_s, weights_);
 }
 
 double PathFollower::smallest_radius_m() const noexcept {
