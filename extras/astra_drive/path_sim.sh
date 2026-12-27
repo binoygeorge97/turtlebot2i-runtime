@@ -5,7 +5,7 @@
 # robot's computer too: it never opens the real port.
 #
 #   path_sim.sh           all scenarios
-#   path_sim.sh line      just the one named (line, curve, weights, mpc, stops, refusals)
+#   path_sim.sh line      just the one named (line, curve, weights, mpc, lag, stops, refusals)
 #
 # B = the runtime's build folder (default: the robot's layout).
 # KEEP=1 keeps the working folder with the logs and prints where it is.
@@ -130,6 +130,31 @@ mpc() {
   end
 }
 
+lag() {
+  title "lag a: a robot whose turning answers a quarter of a second late, as on the floor. Keen weights, 2 m line 10 cm to the right"
+  echo "  the swing is held to 15 and then 8 degrees, each first with the plan as first driven (lag 0), then told of the lag (0.26 s)"
+  echo "  on the floor the nose reached 15.5 and 8.3 with lag 0. Told of the lag it should stay at 15.0 and 8.0"
+  world "$FLOOR --floor-lag" "" "--budget-s 400 --log $W/lag.csv"
+  c lqr 0.02 20
+  for HOW in "mpc 15 0" "mpc 15 0.26" "mpc 8 0" "mpc 8 0.26"; do
+    c follow $HOW; c line 2.0 -0.10; python3 $HERE/path_log.py $W/lag.csv
+  done
+  title "lag b: what 'follow' refuses, and the lag is kept until it is changed"
+  c follow mpc 15 0.9; c follow mpc 15 -1; c follow lqr 15 0.26; c follow mpc; c follow mpc 15 0; c follow lqr; c follow mpc
+  end
+  title "lag c: the curve and the stops with the lag in the plan from the start (--mpc-lag 0.26)"
+  echo "  should end about 1.22 m ahead, 0.51 m to the right, heading -45"
+  world "$FLOOR --floor-lag" "" "--budget-s 200 --follow mpc --mpc-lag 0.26 --log $W/lag_curve.csv"
+  c --no-wait line 0.3; c --no-wait arc 1.0 -45; c line 0.3; truth
+  python3 $HERE/path_log.py $W/lag_curve.csv
+  end
+  world "$FLOOR --floor-lag --bump-at 20" "--block-at 8 --clear-at 10" "--budget-s 200 --follow mpc --mpc-swing 15 --mpc-lag 0.26 --log $W/lag_stop.csv"
+  c line 1.2 0.10; grep "path waiting\|path carries on" $W/drive.out | sed 's/^/  /'
+  c line 0.5; sleep 0.5; c clear; c status
+  grep "steered by\|path_summary\|path:" $W/drive.out | head -4 | cut -c1-400 | sed 's/^/  /'
+  end
+}
+
 refusals() {
   title "refusals a: what is not a path this robot follows"
   world "$FLOOR" "" "--budget-s 200"
@@ -143,8 +168,8 @@ refusals() {
 }
 
 case "$1" in
-  '') line; curve; weights; mpc; stops; refusals ;;
-  line|curve|weights|mpc|stops|refusals) "$1" ;;
+  '') line; curve; weights; mpc; lag; stops; refusals ;;
+  line|curve|weights|mpc|lag|stops|refusals) "$1" ;;
   *) sed -n '2,12p' "$0"; exit 2 ;;
 esac
 sleep 0.3

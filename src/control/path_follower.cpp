@@ -124,6 +124,13 @@ bool PathFollower::set_max_swing_deg(double degrees) noexcept {
     return mpc_.set_max_swing_deg(degrees);
 }
 
+bool PathFollower::set_turn_lag_s(double seconds) noexcept {
+    if (phase_ != Phase::Idle) return false;
+    if (!std::isfinite(seconds) || seconds < 0.0 || seconds > kMaxTurnLagS) return false;
+    config_.turn_lag_s = seconds;
+    return true;
+}
+
 LqrGain PathFollower::gain_for(double curvature_per_m) const noexcept {
     return solve_path_lqr(speed_, curvature_per_m, config_.step_s, weights_);
 }
@@ -169,6 +176,8 @@ PathFollower::Add PathFollower::add(double length, double curvature, double offs
         e_th_ = 0.0;
         largest_e_y_ = 0.0;
         largest_e_th_ = 0.0;
+        turn_rate_ = 0.0;
+        past_dt_.fill(0.0);
         limited_ = false;
         mpc_.reset();
         mpc_iterations_ = 0;
@@ -266,6 +275,19 @@ double PathFollower::curvature_at(double along_m) const noexcept {
     return segments_[i].curvature;
 }
 
+// How far the path's own direction turns between two places along it (rad).
+double PathFollower::path_turn_rad(double from_m, double to_m) const noexcept {
+    double turn = 0.0;
+    for (std::size_t i = current_; i < count_; ++i) {
+        const Segment& s = segments_[i];
+        const bool last = i + 1 == count_;   // past the end the last piece goes on
+        const double a = std::max(from_m, s.s0);
+        const double b = last ? to_m : std::min(to_m, s.s0 + s.length);
+        if (b > a) turn += s.curvature * (b - a);
+    }
+    return turn;
+}
+
 void PathFollower::finish(PathEnd end) noexcept {
     PathReport r;
     r.end = end;
@@ -312,8 +334,25 @@ PathOutput PathFollower::update(const PathInput& input) noexcept {
     const double mid = 0.5 * (th_ + th);
     x_ += step * std::cos(mid);
     y_ += step * std::sin(mid);
-    th_ = th;
     const double dt = std::clamp(input.dt_s, 0.0, 0.1);
+    // How fast the robot is turning: the heading's change over the last few
+    // packets. One packet alone is mostly gyro noise.
+    if (dt > 1.0e-3) {
+        for (std::size_t i = kRatePackets - 1; i > 0; --i) {
+            past_th_[i] = past_th_[i - 1];
+            past_dt_[i] = past_dt_[i - 1];
+        }
+        past_th_[0] = th_;
+        past_dt_[0] = dt;
+        double span = 0.0;
+        std::size_t oldest = 0;
+        for (std::size_t i = 0; i < kRatePackets && past_dt_[i] > 0.0; ++i) {
+            span += past_dt_[i];
+            oldest = i;
+        }
+        turn_rate_ = (th - past_th_[oldest]) / span;
+    }
+    th_ = th;
     elapsed_ += dt;
     project();
 
@@ -347,12 +386,20 @@ PathOutput PathFollower::update(const PathInput& input) noexcept {
     if (config_.controller == PathController::Mpc) {
         // Plan the next seconds. The path's curvature is taken where the
         // robot will be in the middle of each planned step.
+        //
+        // With a turning lag the plan starts from where the robot will be
+        // once the turning already under way has played out (see "The turning
+        // lag" in the header). lag = 0 leaves every number here as it was.
+        const double lag = config_.turn_lag_s;
+        const double e_th_rate = turn_rate_ - speed_ * segments_[current_].curvature;
+        const double e_y = e_y_ + lag * speed_ * e_th_;
+        const double e_th = e_th_ + lag * e_th_rate;
         std::array<double, PathMpc::kMaxHorizon> curvature;
         const int steps = mpc_.horizon();
         const double stride = speed_ * mpc_.config().step_s;
         for (int k = 0; k < steps; ++k) curvature[k] = curvature_at(along_ + (k + 0.5) * stride);
         const MpcResult plan =
-            mpc_.solve(e_y_, e_th_, speed_, w_limit_, weights_, curvature.data());
+            mpc_.solve(e_y, e_th, speed_, w_limit_, weights_, curvature.data());
         mpc_iterations_ = plan.iterations;
         mpc_most_iterations_ = std::max(mpc_most_iterations_, plan.iterations);
         if (plan.converged) {

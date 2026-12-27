@@ -23,6 +23,8 @@
 //                           counts (1.02 creeps left about 1 degree per 20 cm)
 //   --turn-scrub X          a turn loses this share of its rotation (0.1 = a
 //                           10 degree turn by the encoders is really 9)
+//   --floor-lag             turning answers a quarter of a second late, as
+//                           measured on the floor (sim/base_model.hpp)
 //   --bump-at SEC           press the centre bumper for one second at SEC
 //   --cliff-at SEC          report a cliff for one second at SEC
 //   --jam-at SEC            left wheel stops turning from SEC onwards
@@ -86,13 +88,14 @@ int main(int argc, char** argv) {
         else if (arg == "--left-lag" && i + 1 < argc) config.left_shortfall_extra_m_s = std::atof(argv[++i]);
         else if (arg == "--right-scale" && i + 1 < argc) config.right_ground_scale = std::atof(argv[++i]);
         else if (arg == "--turn-scrub" && i + 1 < argc) config.turn_scrub = std::atof(argv[++i]);
+        else if (arg == "--floor-lag") sim::floor_turn_lag(config);
         else if (arg == "--ideal") config.ideal = true;
         else if (arg == "--wheels-up") wheels_up = true;
         else if (arg == "--quiet") quiet = true;
         else {
             std::fprintf(stderr,
                          "usage: %s [--ideal] [--shortfall M_PER_S] [--gyro-bias DEG_PER_S] "
-                         "[--no-gyro] [--left-lag M_PER_S] [--right-scale X] [--turn-scrub X] [--bump-at SEC] [--cliff-at SEC] [--jam-at SEC] "
+                         "[--no-gyro] [--left-lag M_PER_S] [--right-scale X] [--turn-scrub X] [--floor-lag] [--bump-at SEC] [--cliff-at SEC] [--jam-at SEC] "
                          "[--freeze-encoders-at SEC] [--wheels-up] [--quiet]\n",
                          argv[0]);
             return 2;

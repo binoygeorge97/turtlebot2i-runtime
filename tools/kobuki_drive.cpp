@@ -31,8 +31,9 @@
 //   lqr [Y_TOL HEADING_TOL]   what LQR counts as a large error from now on, in
 //                  metres and degrees (as --lqr-y-tol, --lqr-heading-tol); alone
 //                  it says what they are, and the gains they give on a line
-//   follow [lqr | mpc [SWING_DEG]]   which controller steers the paths from now
-//                  on (as --follow, --mpc-swing); alone it says which. See below
+//   follow [lqr | mpc [SWING_DEG [LAG_S]]]   which controller steers the paths
+//                  from now on (as --follow, --mpc-swing, --mpc-lag); alone it
+//                  says which. See below
 //   stop           end the current move now
 //   status         one line about everything
 //   clear          allow moves again after a safety stop (the operator's call)
@@ -81,6 +82,12 @@
 // same wheel limits, the same stops, the same waiting for the watcher. If
 // the plan is not ready in time for a packet, LQR steers that packet, and
 // the path's summary counts how often that happened.
+//
+// LAG_S (0 to 0.6, 0 unless said) tells MPC's plan how late the robot's
+// turning is. With 0 the plan takes a turn rate as had the moment it is asked
+// for, which is how MPC was first driven on the robot; the nose then went
+// half a degree past SWING_DEG on the floor. 0.26 is what six floor runs
+// measured. See "The turning lag" in control/path_follower.hpp.
 //
 // Limits that cannot be changed from the command line:
 //   speed     at most 0.10 m/s at the wheel, on the wire too  (kMaxSpeed)
@@ -380,7 +387,7 @@ constexpr std::size_t kLogRowsSpare = 1024;
                  "usage: %s --port PATH (--wheels-off-floor | --on-floor) "
                  "(--clear-port N | --no-watcher) [--cmd-port N] [--side-min M] "
                  "[--stop-file PATH] [--armed-file PATH] [--budget-s S] [--speed M_PER_S] "
-                 "[--lqr-y-tol M] [--lqr-heading-tol DEG] [--follow lqr|mpc] [--mpc-swing DEG] "
+                 "[--lqr-y-tol M] [--lqr-heading-tol DEG] [--follow lqr|mpc] [--mpc-swing DEG] [--mpc-lag S] "
                  "[--log FILE]\n"
                  "  speed is capped at %.2f m/s, the budget at %.0f s\n",
                  argv0, kMaxSpeed, kMaxBudgetS);
@@ -406,6 +413,7 @@ int main(int argc, char** argv) {
     double lqr_heading_tol = 20.0;
     std::string follow = "lqr";
     double mpc_swing = 40.0;
+    double mpc_lag = 0.0;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--port" && i + 1 < argc) port_path = argv[++i];
@@ -423,6 +431,7 @@ int main(int argc, char** argv) {
         else if (arg == "--lqr-heading-tol" && i + 1 < argc) lqr_heading_tol = std::atof(argv[++i]);
         else if (arg == "--follow" && i + 1 < argc) follow = argv[++i];
         else if (arg == "--mpc-swing" && i + 1 < argc) mpc_swing = std::atof(argv[++i]);
+        else if (arg == "--mpc-lag" && i + 1 < argc) mpc_lag = std::atof(argv[++i]);
         else if (arg == "--log" && i + 1 < argc) log_path = argv[++i];
         else usage(argv[0]);
     }
@@ -460,8 +469,10 @@ int main(int argc, char** argv) {
                              "--lqr-heading-tol in [2, 90] degrees\n");
         return 2;
     }
-    if ((follow != "lqr" && follow != "mpc") || !(mpc_swing >= 1.0) || mpc_swing > 80.0) {
-        std::fprintf(stderr, "refusing: --follow is lqr or mpc, and --mpc-swing is in [1, 80] degrees\n");
+    if ((follow != "lqr" && follow != "mpc") || !(mpc_swing >= 1.0) || mpc_swing > 80.0 ||
+        !(mpc_lag >= 0.0) || mpc_lag > control::PathFollower::kMaxTurnLagS) {
+        std::fprintf(stderr, "refusing: --follow is lqr or mpc, --mpc-swing is in [1, 80] degrees, "
+                             "--mpc-lag in [0, %.1f] s\n", control::PathFollower::kMaxTurnLagS);
         return 2;
     }
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -528,6 +539,7 @@ int main(int argc, char** argv) {
     path_config.controller = follow == "mpc" ? control::PathController::Mpc
                                              : control::PathController::Lqr;
     path_config.mpc.max_swing_deg = mpc_swing;
+    path_config.turn_lag_s = mpc_lag;
     control::PathFollower path(path_config);
     int path_step_us = 0;                 // what the last path.update() took
     int path_step_max_us = 0;             // ... and the most on this path
@@ -869,8 +881,8 @@ int main(int argc, char** argv) {
                       r.largest_cross_track_m, r.x_m, r.y_m, r.turned_deg, r.seconds, r.segments,
                       mpc ? "mpc" : "lqr", r.largest_swing_deg,
                       path_steps > 0 ? path_step_sum_us / path_steps : 0.0, path_step_max_us) +
-               (mpc ? format(" plans=%d fallbacks=%d most_iterations=%d", r.mpc_plans,
-                             r.mpc_fallbacks, r.mpc_most_iterations)
+               (mpc ? format(" plans=%d fallbacks=%d most_iterations=%d lag=%.2f", r.mpc_plans,
+                             r.mpc_fallbacks, r.mpc_most_iterations, path.turn_lag_s())
                     : std::string()) +
                (path_waits > 0 ? format(" waited_for_watcher=%d", path_waits) : std::string());
     };
@@ -933,9 +945,11 @@ int main(int argc, char** argv) {
                             path.turn_rate_limit_rad_s() * kDegPerRad, path.y_tolerance_m(),
                             path.heading_tolerance_deg(),
                             path.controller() == control::PathController::Mpc
-                                ? format("mpc (swing up to %.1f deg, plans %.1f s ahead)",
+                                ? format("mpc (swing up to %.1f deg, plans %.1f s ahead, "
+                                         "turning lag %.2f s)",
                                          path.max_swing_deg(),
-                                         path.mpc().horizon() * path.mpc().config().step_s).c_str()
+                                         path.mpc().horizon() * path.mpc().config().step_s,
+                                         path.turn_lag_s()).c_str()
                                 : "lqr");
                 return format("accepted %u", move_id);
             case control::PathFollower::Add::Extended:
@@ -1136,18 +1150,23 @@ int main(int argc, char** argv) {
                 // Moves nothing: it only changes what steers the next path.
                 char which[16] = {};
                 double swing = 0.0;
-                const int given = std::sscanf(text.c_str(), "%*s %15s %lf", which, &swing);
+                double lag = 0.0;
+                const int given = std::sscanf(text.c_str(), "%*s %15s %lf %lf", which, &swing, &lag);
                 const std::string name = which;
                 std::string said = "ok";
                 if (given >= 1) {
                     const bool mpc = name == "mpc";
                     if (path.active()) {
                         said = "refused busy (the robot is following a path)";
-                    } else if ((!mpc && name != "lqr") || (given == 2 && !mpc) ||
-                               (given == 2 && !path.set_max_swing_deg(swing))) {
-                        said = "refused it is 'follow lqr' or 'follow mpc [SWING_DEG]', the swing "
-                               "in [1, 80] degrees";
+                    } else if ((!mpc && name != "lqr") || (given >= 2 && !mpc) ||
+                               (given >= 2 && (!(swing >= 1.0) || swing > 80.0)) ||
+                               (given == 3 &&
+                                (!(lag >= 0.0) || lag > control::PathFollower::kMaxTurnLagS))) {
+                        said = "refused it is 'follow lqr' or 'follow mpc [SWING_DEG [LAG_S]]', the "
+                               "swing in [1, 80] degrees, the lag in [0, 0.6] s";
                     } else {
+                        if (given >= 2) (void)path.set_max_swing_deg(swing);
+                        if (given == 3) (void)path.set_turn_lag_s(lag);
                         (void)path.set_controller(mpc ? control::PathController::Mpc
                                                       : control::PathController::Lqr);
                     }
@@ -1155,9 +1174,10 @@ int main(int argc, char** argv) {
                 if (said == "ok") {
                     const control::MpcConfig& c = path.mpc().config();
                     said = path.controller() == control::PathController::Mpc
-                               ? format("ok follow=mpc swing=%.1f plans %d steps of %.2f s (%.1f s ahead), "
+                               ? format("ok follow=mpc swing=%.1f lag=%.2f plans %d steps of %.2f s (%.1f s ahead), "
                                         "y_tol=%.3f heading_tol=%.1f, turn rate up to %.1f deg/s",
-                                        path.max_swing_deg(), path.mpc().horizon(), c.step_s,
+                                        path.max_swing_deg(), path.turn_lag_s(),
+                                        path.mpc().horizon(), c.step_s,
                                         path.mpc().horizon() * c.step_s, path.y_tolerance_m(),
                                         path.heading_tolerance_deg(),
                                         path.turn_rate_limit_rad_s() * kDegPerRad)
@@ -1211,7 +1231,7 @@ int main(int argc, char** argv) {
             } else {
                 commands.reply(from, "refused unknown command (fwd M, turn DEG, vel M_PER_S DEG_PER_S, "
                                      "line M [OFFSET_M], arc RADIUS_M DEG, lqr [Y_TOL_M HEADING_TOL_DEG], "
-                                     "follow [lqr | mpc [SWING_DEG]], stop, status, clear, quit)");
+                                     "follow [lqr | mpc [SWING_DEG [LAG_S]]], stop, status, clear, quit)");
             }
         }
         if (quit) break;

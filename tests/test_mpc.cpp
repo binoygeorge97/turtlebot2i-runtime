@@ -47,8 +47,12 @@ PathConfig with_mpc(double max_swing_deg = 40.0) {
 }
 
 // A robot that does exactly what it is told: only the geometry is tested.
+// With turn_lag_s it still does, but its turn rate follows what it is told
+// with that lag.
 struct IdealRig {
     PathFollower path;
+    double turn_lag_s = 0.0;
+    double w = 0.0;   // the turn rate it has
     double x = 0.0, y = 0.0, th = 0.0, distance = 0.0;
     PathOutput out{};
     double largest_w = 0.0;
@@ -59,7 +63,9 @@ struct IdealRig {
     void tick() {
         x += out.v_m_s * std::cos(th) * kDt;
         y += out.v_m_s * std::sin(th) * kDt;
-        th += out.w_rad_s * kDt;
+        w = turn_lag_s > 0.0 ? w + (out.w_rad_s - w) * (1.0 - std::exp(-kDt / turn_lag_s))
+                             : out.w_rad_s;
+        th += w * kDt;
         distance += out.v_m_s * kDt;
         PathInput in;
         in.dt_s = kDt;
@@ -367,6 +373,87 @@ TEST(path_mpc_gives_up_when_the_robot_is_nowhere_near_the_path_like_lqr) {
     CHECK_EQ(rig.out.v_m_s, 0.0);
 }
 
+// ---- The turning lag ---------------------------------------------------------------
+
+TEST(path_mpc_turning_lag_is_set_between_paths_and_is_none_unless_asked_for) {
+    IdealRig rig(with_mpc(15.0));
+    CHECK(rig.path.turn_lag_s() == 0.0);
+    CHECK(!rig.path.set_turn_lag_s(-0.1));
+    CHECK(!rig.path.set_turn_lag_s(0.7));
+    CHECK(!rig.path.set_turn_lag_s(std::nan("")));
+    CHECK(rig.path.turn_lag_s() == 0.0);
+    CHECK(rig.path.set_turn_lag_s(0.26));
+    CHECK(rig.path.turn_lag_s() == 0.26);
+    CHECK(rig.path.add_line(0.3, 0.02) == PathFollower::Add::Started);
+    CHECK(!rig.path.set_turn_lag_s(0.0));
+    CHECK(rig.run().end == PathEnd::Reached);
+    CHECK(rig.path.set_turn_lag_s(0.0));
+}
+
+TEST(path_mpc_goes_past_its_swing_limit_on_a_robot_that_turns_late_unless_the_plan_knows) {
+    // The same robot twice: its turn rate follows what is asked 0.26 s late.
+    // One plan does not know, the other does.
+    PathConfig keen = with_mpc(15.0);
+    keen.y_tolerance_m = 0.02;
+    PathConfig told = keen;
+    told.turn_lag_s = 0.26;
+    IdealRig unaware(keen);
+    IdealRig aware(told);
+    unaware.turn_lag_s = aware.turn_lag_s = 0.26;
+    CHECK(unaware.path.add_line(2.0, -0.10) == PathFollower::Add::Started);
+    CHECK(aware.path.add_line(2.0, -0.10) == PathFollower::Add::Started);
+    const PathReport late = unaware.run();
+    const PathReport in_time = aware.run();
+    CHECK(late.end == PathEnd::Reached && in_time.end == PathEnd::Reached);
+    CHECK(late.largest_swing_deg > 15.3);
+    CHECK(in_time.largest_swing_deg < 15.02);
+    CHECK(in_time.largest_swing_deg > 14.8);   // and it still uses the swing it has
+    CHECK_NEAR(aware.y, -0.10, 0.003);
+    CHECK(in_time.mpc_fallbacks == 0);
+    CHECK(aware.largest_w <= kTurnLimit + 1e-12);
+    // Knowing costs next to nothing on the way: the two take the same time.
+    CHECK_NEAR(in_time.seconds, late.seconds, 0.5);
+}
+
+TEST(path_mpc_told_of_a_lag_the_robot_does_not_have_still_follows_the_path) {
+    // The number is a measurement and can be wrong. Twice the truth, and a
+    // lag where there is none, must both still drive well.
+    for (const double robot_lag : {0.0, 0.13}) {
+        PathConfig told = with_mpc(15.0);
+        told.y_tolerance_m = 0.02;
+        told.turn_lag_s = 0.26;
+        IdealRig rig(told);
+        rig.turn_lag_s = robot_lag;
+        CHECK(rig.path.add_line(0.2, 0.08) == PathFollower::Add::Started);
+        CHECK(rig.path.add_arc(0.6, 90.0) == PathFollower::Add::Extended);
+        CHECK(rig.path.add_line(0.2) == PathFollower::Add::Extended);
+        const PathReport r = rig.run();
+        CHECK(r.end == PathEnd::Reached);
+        // Where the arc begins the plan is a fifth of a degree generous, lag
+        // or no lag: it places the bend to the nearest planned step.
+        CHECK(r.largest_swing_deg < 15.25);
+        CHECK(std::abs(r.cross_track_m) < 0.003);
+        CHECK(r.mpc_fallbacks == 0);
+        CHECK(rig.largest_w <= kTurnLimit + 1e-12);
+    }
+}
+
+TEST(path_lqr_does_not_use_the_turning_lag) {
+    PathConfig plain;
+    PathConfig told;
+    told.turn_lag_s = 0.26;
+    IdealRig a(plain);
+    IdealRig b(told);
+    CHECK(a.path.add_line(1.0, 0.05) == PathFollower::Add::Started);
+    CHECK(b.path.add_line(1.0, 0.05) == PathFollower::Add::Started);
+    for (int i = 0; i < 2000 && a.path.active(); ++i) {
+        a.tick();
+        b.tick();
+        CHECK(a.out.w_rad_s == b.out.w_rad_s);
+    }
+    CHECK(!b.path.active());
+}
+
 // ---- Against the simulated floor robot ---------------------------------------------
 
 namespace {
@@ -380,10 +467,13 @@ struct FloorRig {
     double fastest_wire_mm_s = 0.0;
     double largest_true_swing_deg = 0.0;
 
-    explicit FloorRig(PathConfig config) : robot(floor_robot()), path(config) {}
+    // late = its turning answers a quarter of a second late, as measured.
+    explicit FloorRig(PathConfig config, bool late = false)
+        : robot(floor_robot(late)), path(config) {}
 
-    static sim::BaseModelConfig floor_robot() {
+    static sim::BaseModelConfig floor_robot(bool late) {
         sim::BaseModelConfig c;
+        if (late) sim::floor_turn_lag(c);
         c.shortfall_m_s = 0.046;
         c.right_ground_scale = 1.02;
         c.left_shortfall_extra_m_s = 0.004;
@@ -460,5 +550,53 @@ TEST(sim_floor_robot_follows_a_gentle_curve_by_mpc) {
     CHECK_NEAR(rig.robot.y_m(), 1.0 - std::cos(a) + 0.3 * std::sin(a), 0.03);
     CHECK_NEAR(rig.robot.heading_deg(), 45.0, 1.5);
     CHECK(r.largest_cross_track_m < 0.02);
+    CHECK(r.mpc_fallbacks == 0);
+}
+
+TEST(sim_floor_robot_that_turns_late_holds_its_swing_limit_when_the_plan_knows_the_lag) {
+    // The floor runs of 2026-12-27, in simulation: keen weights, a 2 m line
+    // 10 cm to the right, the swing held to 15 and to 8 degrees. On the floor
+    // the nose reached 15.5 and 8.3.
+    for (const double swing : {15.0, 8.0}) {
+        PathConfig as_driven = with_mpc(swing);
+        as_driven.y_tolerance_m = 0.02;
+        PathConfig told = as_driven;
+        told.turn_lag_s = 0.26;
+        FloorRig before(as_driven, true);
+        FloorRig after(told, true);
+        before.rest(1.5);
+        after.rest(1.5);
+        const double y0 = after.robot.y_m();
+        CHECK(before.path.add_line(2.0, -0.10) == PathFollower::Add::Started);
+        CHECK(after.path.add_line(2.0, -0.10) == PathFollower::Add::Started);
+        const PathReport b = before.run();
+        const PathReport a = after.run();
+        CHECK(b.end == PathEnd::Reached && a.end == PathEnd::Reached);
+        CHECK(b.largest_swing_deg > swing + 0.2);
+        CHECK(a.largest_swing_deg < swing + 0.1);
+        CHECK(a.largest_swing_deg > swing - 0.3);
+        CHECK_NEAR(after.robot.y_m() - y0, -0.10, 0.015);
+        CHECK(std::abs(a.cross_track_m) < 0.005);
+        CHECK(after.fastest_wire_mm_s <= kWheelCap * 1000.0 + 0.5);
+        CHECK(a.mpc_fallbacks == 0);
+        CHECK_NEAR(a.seconds, b.seconds, 1.0);
+    }
+}
+
+TEST(sim_floor_robot_that_turns_late_follows_a_curve_by_mpc_that_knows_the_lag) {
+    PathConfig told = with_mpc();
+    told.turn_lag_s = 0.26;
+    FloorRig rig(told, true);
+    rig.rest(1.5);
+    CHECK(rig.path.add_line(0.3) == PathFollower::Add::Started);
+    CHECK(rig.path.add_arc(1.0, -45.0) == PathFollower::Add::Extended);
+    CHECK(rig.path.add_line(0.3) == PathFollower::Add::Extended);
+    const PathReport r = rig.run();
+    CHECK(r.end == PathEnd::Reached);
+    const double a = 45.0 * kRadPerDeg;
+    CHECK_NEAR(rig.robot.x_m(), 0.3 + std::sin(a) + 0.3 * std::cos(a), 0.03);
+    CHECK_NEAR(rig.robot.y_m(), -(1.0 - std::cos(a) + 0.3 * std::sin(a)), 0.03);
+    CHECK_NEAR(rig.robot.heading_deg(), -45.0, 1.5);
+    CHECK(r.largest_cross_track_m < 0.005);
     CHECK(r.mpc_fallbacks == 0);
 }

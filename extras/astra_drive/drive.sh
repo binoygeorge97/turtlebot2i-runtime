@@ -21,11 +21,14 @@
 #                             that follow: sideways 5..500 mm, heading 2..90 degrees.
 #                             Smaller is keener. 50 20 is what it starts with. Alone,
 #                             it says what they are now. Moves nothing
-#   drive.sh follow [lqr | mpc [SWING_DEG]]   which controller steers the paths that
-#                             follow. mpc plans 6 s ahead with the turn rate limit in
-#                             the plan, and keeps the nose within SWING_DEG of the
-#                             path's direction (1..80, 40 unless said). Same weights
-#                             as lqr. Alone, it says which it is now. Moves nothing
+#   drive.sh follow [lqr | mpc [SWING_DEG [LAG_MS]]]   which controller steers the
+#                             paths that follow. mpc plans 6 s ahead with the turn rate
+#                             limit in the plan, and keeps the nose within SWING_DEG of
+#                             the path's direction (1..80, 40 unless said). LAG_MS tells
+#                             the plan how late the robot's turning is (0..600; 260 is
+#                             what the floor runs measured; 0, the plan as first driven,
+#                             unless said). Same weights as lqr. Alone, it says which it
+#                             is now. Moves nothing
 #   drive.sh left DEG         turn left, at most 30 degrees
 #   drive.sh right DEG        turn right, at most 30 degrees
 #   drive.sh stop             end the current move now
@@ -158,9 +161,10 @@ case "$1" in
       '') ask follow ;;
       lqr) [ -z "$3" ] || { echo "follow lqr takes nothing more"; exit 2; }; ask follow lqr ;;
       mpc)
-        case "$3" in *[!0-9]*) echo "give a whole number: follow mpc [SWING_DEG]"; exit 2;; esac
-        ask follow mpc $3 ;;
-      *) echo "follow lqr | follow mpc [SWING_DEG]"; exit 2 ;;
+        case "$3$4" in *[!0-9]*) echo "give whole numbers: follow mpc [SWING_DEG [LAG_MS]]"; exit 2;; esac
+        if [ -n "$4" ]; then ask follow mpc "$3" "$(echo "scale=3; $4/1000" | bc)"
+        else ask follow mpc $3; fi ;;
+      *) echo "follow lqr | follow mpc [SWING_DEG [LAG_MS]]"; exit 2 ;;
     esac
     ;;
   fwd|go|left|right)
