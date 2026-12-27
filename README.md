@@ -384,7 +384,7 @@ What those drives showed that is not LQR's doing:
   floor and carried on by themselves; one start was refused for the same
   reason and worked at the second try.
 - **Wheels and gyro disagree.** On the 2 m line the encoders say the robot
-  ended 2.0 degrees from where the gyro says. The follower goes by the gyro.
+  ended about 2 degrees from where the gyro says. The follower goes by the gyro.
   Which one is right decides where the robot really ended, by up to a few
   centimetres, and only a measurement on the floor can tell.
 
