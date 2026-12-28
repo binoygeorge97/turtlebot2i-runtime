@@ -35,6 +35,17 @@ struct LqrCostToGo {
 LqrGain solve_path_lqr(double v_m_s, double curvature_per_m, double dt_s,
                        const LqrWeights& weights, LqrCostToGo* cost_to_go = nullptr) noexcept;
 
+// The LQR law as the follower uses it: the turn rate for these errors on a
+// path of this curvature, before it is clipped to the turn rate there is.
+// The sideways error that goes into the law is clipped, so that far from the
+// path the robot heads for it at max_approach_rad at most.
+inline double path_lqr_turn_rate(const LqrGain& gain, double e_y_m, double e_th_rad, double v_m_s,
+                                 double curvature_per_m, double max_approach_rad) noexcept {
+    const double clip = gain.k_y > 0.0 ? max_approach_rad * gain.k_th / gain.k_y : 0.0;
+    const double e_y = e_y_m < -clip ? -clip : e_y_m > clip ? clip : e_y_m;
+    return v_m_s * curvature_per_m - gain.k_y * e_y - gain.k_th * e_th_rad;
+}
+
 // The continuous-time answer, in closed form. Used to check the iteration.
 LqrGain path_lqr_closed_form(double v_m_s, double curvature_per_m,
                              const LqrWeights& weights) noexcept;

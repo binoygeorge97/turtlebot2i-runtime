@@ -60,6 +60,7 @@ add_library(tb_control
   src/control/manual_drive.cpp
   src/control/path_follower.cpp
   src/control/path_mpc.cpp
+  src/control/path_policy.cpp
   src/control/base_controller.cpp)
 target_link_libraries(tb_control PUBLIC tb_kobuki)
 
@@ -132,6 +133,12 @@ target_link_libraries(teleop_server PRIVATE tb_telemetry)
 add_executable(telemetry_sim tools/telemetry_sim.cpp)
 target_link_libraries(telemetry_sim PRIVATE tb_telemetry)
 
+# Asks LQR or MPC what they would do, at random places and along simulated
+# drives, for training a network that steers in their place. No port: it
+# cannot talk to the robot. See python/train_path_policy.py
+add_executable(path_policy_data tools/path_policy_data.cpp)
+target_link_libraries(path_policy_data PRIVATE tb_control)
+
 # Replays recorded depth frames through the obstacle watcher's decision.
 add_executable(watcher_replay tools/watcher_replay.cpp)
 target_include_directories(watcher_replay PRIVATE src)
@@ -150,6 +157,7 @@ add_executable(unit_tests
   tests/test_manual.cpp
   tests/test_path.cpp
   tests/test_mpc.cpp
+  tests/test_policy.cpp
   tests/test_teleop.cpp
   tests/test_clearance.cpp
   tests/test_telemetry.cpp
@@ -157,4 +165,6 @@ add_executable(unit_tests
   tests/test_shm_history.cpp
   tests/test_recording.cpp)
 target_link_libraries(unit_tests PRIVATE tb_control tb_telemetry tb_mapping tb_recording)
+# The trained networks the tests load (tests/test_policy.cpp)
+target_compile_definitions(unit_tests PRIVATE TB_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models")
 add_test(NAME unit_tests COMMAND unit_tests)

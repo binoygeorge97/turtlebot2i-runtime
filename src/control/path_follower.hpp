@@ -86,6 +86,15 @@
 // 0 (the default) is the plan as it was first driven on the robot. LQR does
 // not use the number.
 //
+// A third controller is a small neural network trained to give the turn rate
+// LQR or MPC would give (control/path_policy.hpp). It takes MPC's place in
+// update() and is given what MPC is given. A network steers only if it was
+// trained for this robot's speed and turn rate, the weights in use and (for
+// a copy of MPC) the swing limit asked for: policy_fit() says, and a path is
+// refused otherwise. A packet where the robot is outside what the network
+// was trained on, or where its answer is not a number, is steered by the LQR
+// law and counted.
+//
 // The output goes through DriveCorrector like any other velocity request.
 // Pure: no I/O, no clock. Stops for safety are not decided here; whoever
 // owns the port calls abort().
@@ -99,6 +108,7 @@
 
 #include "control/path_lqr.hpp"
 #include "control/path_mpc.hpp"
+#include "control/path_policy.hpp"
 
 namespace tb::control {
 
@@ -107,6 +117,30 @@ namespace tb::control {
 enum class PathController : std::uint8_t {
     Lqr,   // turn rate = -k_y * sideways - k_th * heading, clipped
     Mpc,   // the first turn rate of a plan over the next seconds
+    Network,   // a neural network trained to answer like one of the two above
+};
+
+// Whether the network that was loaded may steer with the settings as they are.
+enum class PolicyFit : std::uint8_t {
+    Ok,
+    None,        // no network has been loaded
+    Speed,       // trained for another speed
+    TurnLimit,   // trained for another turn rate limit
+    Weights,     // trained with other weights (y_tolerance, heading_tolerance)
+    Horizon,     // (copy of MPC) trained on another look-ahead than MPC's here
+    Swing,       // (copy of MPC) the swing limit is outside what it was trained on
+};
+const char* describe(PolicyFit fit) noexcept;
+
+// What the controller was given on the last update() of a running path: for
+// logs, and for asking a teacher what it would have answered there.
+struct SteeringInput {
+    bool valid = false;
+    double e_y_m = 0.0;            // as the controller got them: with the turning
+    double e_th_rad = 0.0;         //   lag's look-ahead, if that is in use
+    double curvature_here = 0.0;   // of the piece of path the robot is on
+    int steps = 0;                 // entries of `curvature`: MPC's horizon
+    std::array<double, PathMpc::kMaxHorizon> curvature{};   // where it will be, step by step
 };
 
 struct PathConfig {
@@ -179,6 +213,10 @@ struct PathReport {
     int mpc_plans = 0;             // packets steered by a plan
     int mpc_fallbacks = 0;         // packets where the solver did not finish; LQR steered
     int mpc_most_iterations = 0;   // the most any plan took
+    // Only with a network:
+    PolicyTeacher policy_teacher = PolicyTeacher::Lqr;   // what it is a copy of
+    int policy_steps = 0;          // packets steered by the network
+    int policy_fallbacks = 0;      // packets outside what it was trained on; LQR steered
 };
 
 class PathFollower {
@@ -193,6 +231,7 @@ public:
         TooLong,    // more than max_length_m would be ahead
         Full,       // no room for another segment
         Ending,     // the running path is already coming to rest
+        NoPolicy,   // a network is to steer, and policy_fit() is not Ok
     };
 
     // A straight piece. The first one may start `offset_m` to the left of the
@@ -220,6 +259,16 @@ public:
     static constexpr double kMaxTurnLagS = 0.6;
     bool set_turn_lag_s(double seconds) noexcept;
     double turn_lag_s() const noexcept { return config_.turn_lag_s; }
+    // The network that steers when the controller is Network. Copied in. Only
+    // between paths; false while one is being followed or if it is not loaded.
+    bool set_policy(const PathPolicy& policy) noexcept;
+    const PathPolicy& policy() const noexcept { return policy_; }
+    // Whether the network held here may steer with the settings as they
+    // are; and whether another one could, with that swing limit.
+    PolicyFit policy_fit() const noexcept;
+    PolicyFit policy_fit(const PathPolicy& policy, double max_swing_deg) const noexcept;
+    bool policy_fell_back() const noexcept { return policy_fell_back_; }
+    const SteeringInput& steering_input() const noexcept { return steering_; }
     PathController controller() const noexcept { return config_.controller; }
     double max_swing_deg() const noexcept { return mpc_.config().max_swing_deg; }
     // The plan MPC made in the last update(), and what making it took.
@@ -320,6 +369,12 @@ private:
     int mpc_plans_ = 0;
     int mpc_fallbacks_ = 0;
     int mpc_most_iterations_ = 0;
+
+    PathPolicy policy_;
+    bool policy_fell_back_ = false;
+    int policy_steps_ = 0;
+    int policy_fallbacks_ = 0;
+    SteeringInput steering_{};
 
     double elapsed_ = 0.0;
     double time_limit_ = 0.0;
