@@ -51,7 +51,7 @@ def draw(models: dict, scores: dict, test_runs: list, path: str) -> str:
 
     fig = plt.figure(figsize=(12.5, 8.2), dpi=160, facecolor="white")
     grid = fig.add_gridspec(2, 4, height_ratios=[1.0, 0.85], hspace=0.42, wspace=0.55,
-                            left=0.06, right=0.985, top=0.9, bottom=0.08)
+                            left=0.06, right=0.95, top=0.9, bottom=0.08)
     fig.suptitle(f"Models of the robot against held-back run {run.name}, simulated from its commands alone",
                  x=0.06, ha="left", fontsize=12.5, color=INK)
 
