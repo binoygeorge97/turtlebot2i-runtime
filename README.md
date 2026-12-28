@@ -47,6 +47,8 @@ src/
 │   ├── path_lqr.hpp         the LQR gain and its cost-to-go
 │   ├── path_mpc.*           MPC: a plan over the next 6 s with the limits in
 │   │                        it, and the solver for it
+│   ├── path_policy.*        a small neural network that steers in LQR's or
+│   │                        MPC's place, trained to answer like them
 │   ├── clearance_message.hpp  what an obstacle watcher tells the drive program
 │   └── base_controller.*    one control tick: safety, limits, ramps, output
 │
@@ -91,6 +93,8 @@ viewer/                    the viewer's web page (runs in a browser on the lapto
 tools/fake_kobuki.cpp      a simulated Kobuki on a pseudo terminal
 tools/kobuki_drive.cpp     the long-running drive program (moves on request)
 tools/kobuki_drive_cmd.cpp sends it one request and prints the answer
+tools/path_policy_data.cpp asks LQR or MPC for their answers, to train a network on
+python/train_path_policy.py  trains that network (PyTorch); models/ holds the result
 tools/watcher_replay.cpp   runs the obstacle watcher's decision over recorded depth
 tools/kobuki_wheel_test.cpp  one timed wheel run, for first tests and measuring
 tools/kobuki_monitor.cpp   listen-only check of the base
@@ -517,6 +521,130 @@ the lag or one and a half times the lag stays within 0.02 degrees of its
 limit on a line. Without a swing limit there is nothing for it to improve.
 It has not been driven on the real robot yet.
 
+## Following a path with a neural network that copies LQR or MPC
+
+MPC makes a plan of 30 turn rates on every packet and sends one of them. But
+the one it sends is a fixed function of what it is given: the two errors,
+the path's bends ahead and the swing limit. A function can be learned. A
+small network trained on the controller's own answers ("imitation learning",
+"behaviour cloning": the controller is the teacher, the network the student)
+steers in its place (`src/control/path_policy.hpp`):
+
+```bash
+./build/kobuki_drive ... --policy-dir models   # reads the two networks once, at the start
+./build/kobuki_drive_cmd lqr 0.02 20           # the weights they were trained for
+./build/kobuki_drive_cmd follow nn lqr         # the network that copies LQR steers the paths that follow
+./build/kobuki_drive_cmd follow nn mpc 15      # the one that copies MPC, swing held to 15 degrees
+./build/kobuki_drive_cmd follow nn mpc 15 0.26 #   and told of the turning lag, as MPC can be
+./build/kobuki_drive_cmd follow mpc 15         # back to MPC itself
+```
+
+- **The network.** Feed-forward, two hidden layers with `relu`, one output:
+  the turn rate as a share of the turn rate there is. 32 units a layer for
+  the copy of LQR (1473 numbers), 64 for the copy of MPC (4993). `relu` was
+  not picked at random: the answer of an MPC with a quadratic cost and
+  linear limits is piecewise linear in where the robot is, and a `relu`
+  network is a piecewise linear function.
+- **What it is given.** Eleven numbers: sideways error, heading error, the
+  path's curvature here and in MPC's first planned step, its mean curvature
+  in each of the six seconds MPC plans over, and the swing limit. That is
+  everything the teachers' answers depend on, once the weights, the speed
+  and the turn rate limit are fixed. Those are written in the network's file.
+- **The same place in the code as MPC.** The network replaces only the line
+  that works out the turn rate. The follower clips its answer to the turn
+  rate there is, as it clips LQR's, and the wheel limits, the stops, the
+  watcher's "clear", waiting for the watcher and giving up when lost are the
+  same code for all three.
+- **It steers only what it was trained for.** `follow nn` is refused, with
+  the reason, if the weights (`lqr`), the speed, the turn rate limit or the
+  swing limit are not the ones in the network's file (weights `0.02 20`,
+  swing 5 to 40 degrees). So is a path, if they were changed afterwards.
+- **Outside what it has seen, LQR steers.** The file records the range of
+  errors and curvatures the network was trained on (30 cm, 60 degrees). A
+  packet outside it, or one where the network's answer is not a number, is
+  steered by the LQR law and counted in the path's summary (`fallbacks=`).
+- **No library on the robot.** The network is a text file of numbers and
+  one short loop of C++: no memory allocated, fixed loop bounds.
+
+### Training
+
+`extras/path_policy/train.sh` goes from nothing to `models/path_policy_lqr.txt`
+and `models/path_policy_mpc.txt` in about ten minutes on four cores, without
+a graphics card. It needs Python with numpy and PyTorch, on a laptop or
+desktop; the robot needs neither.
+
+1. **Ask the teacher at a million random places** (`path_policy_data
+   --samples`). The places cover the whole range, at every size of error
+   from millimetres up, with straight paths, arcs and joints between them
+   ahead. The teacher is the same C++ the robot runs, so the network learns
+   what `kobuki_drive` would have done, not a re-implementation of it.
+2. **Train** (`python/train_path_policy.py`). Where the teacher says "flat
+   out" any answer at or beyond the limit is right, so the loss counts only
+   an answer short of the limit there (the script's header has the detail).
+3. **Three times: let the network drive, and ask the teacher about the
+   places it got to** (`path_policy_data --rollouts`; this is "DAgger",
+   dataset aggregation). A network trained only on places the teacher goes
+   never sees where its own small errors take it. 400 random paths a round
+   on a simple simulated robot, half of them with the turning lag, with a
+   knock off course now and then.
+
+### How well it copies
+
+Against the teacher at 200 000 fresh random places, as a share of the turn
+rate limit (6.2 deg/s), by `path_policy_data --check`:
+
+| Network | Typical error (rms) | 99 in 100 under | Worst |
+| --- | --- | --- | --- |
+| copy of LQR | 0.08% | 0.26% | 14% |
+| copy of MPC | 0.21% | 0.69% | 12% |
+
+The worst places are far from the path with two tight arcs joining just
+ahead, which a drive rarely meets. With a straight path ahead the worst is
+1.3% for the copy of LQR and 6.7% for the copy of MPC. Neither network
+turns the other way than its teacher anywhere the teacher asks for more than
+a fifth of the turn rate. On the places along 200 fresh drives of its own,
+the copy of MPC is off by 0.17% typically; before the three rounds of its
+own drives it was 0.45%.
+
+Driven by the whole drive program in simulation (`extras/astra_drive/path_sim.sh
+nn`, the floor robot), the line 2 m long and 10 cm to the right with keen
+weights:
+
+| Steered by | Swing | Within 1 cm after | Past the line | Working out one turn rate |
+| --- | --- | --- | --- | --- |
+| LQR | 24.7 degrees | 31.2 cm (8.9 s) | 1.8 mm | 1 us |
+| its copy | 24.7 | 31.2 cm (8.9 s) | 1.8 mm | 4 us |
+| MPC, swing up to 15 | 15.0 | 40.4 cm (11.2 s) | 0.9 mm | 66 us |
+| its copy | 15.0 | 40.4 cm (11.2 s) | 1.0 mm | 9 us |
+| MPC, swing up to 8 | 8.0 | 67.1 cm (18.2 s) | 0.2 mm | 73 us |
+| its copy | 8.0 | 67.1 cm (18.1 s) | 0.2 mm | 8 us |
+
+![Each controller and its network copy on the same line, simulated](docs/network_copies_sim.png)
+
+The two drives of each pair are never more than 0.1 mm apart, which is the
+log's resolution. No packet was left to LQR. The copy of MPC holds the swing
+limit to a tenth of a degree, on the robot that turns late too once it is
+told of the lag (15.0 and 8.0 degrees, like MPC). The times are on a 2.1 GHz
+Xeon: the network answers in about an eighth of the time MPC's plan takes.
+On the robot's Celeron MPC took 0.8 to 1.0 ms; the network's time there has
+not been measured.
+
+What this result is, and is not:
+
+- **The copy is this good because the problem is small.** Eleven inputs,
+  one output, a teacher that answers a million questions in five seconds
+  and is never wrong. A network that learns from camera pictures has none
+  of those.
+- **The network does not keep MPC's promises, it repeats MPC's answers.**
+  MPC's turn rate limit is enforced by the follower's clip. Its swing limit
+  is held only as closely as the network copies. Here that is a tenth of a
+  degree, but nothing proves it for every place.
+- **A copy cannot be better than its teacher.** It drives like LQR or MPC
+  with these weights at this speed, and has to be trained again for others.
+  A controller trained against a model of the robot instead of against a
+  teacher is the step after this.
+- **It has not been driven on the real robot yet.**
+
 ## The drive log as data
 
 `kobuki_drive --log FILE` writes one row per packet from the base (50 a
@@ -538,7 +666,7 @@ columns, for anyone fitting a model of how the robot moves:
 | `nearest_mm`, `left_room_mm`, `right_room_mm` | what the obstacle watcher reported |
 | `fault_bits`, `state` | bumper, cliff and so on; `r` driving, `w` stopped and waiting for the watcher, `z` sending zero |
 | `cross_track_mm`, `along_mm`, `heading_error_deg` | following a path: the errors the controller saw |
-| `follower`, `plan_iterations`, `step_us` | `l` LQR or `m` MPC, solver iterations (negative: LQR steered that packet), time to work out the turn rate |
+| `follower`, `plan_iterations`, `step_us` | `l` LQR, `m` MPC or `n` a network, solver iterations (negative: LQR steered that packet; a network's packets have 0, or -1 where LQR steered), time to work out the turn rate |
 
 Why a move stopped is in the program's output (`drive.log`), by move number.
 
