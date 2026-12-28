@@ -6,8 +6,8 @@ usage: path_log.py LOG.csv [--move N] [--rows]
 Prints, for the last path in the log (or move N): how the sideways error
 went (start, largest, when it came within 1 cm, end), the same for the
 heading error, how hard the turn rate was used, what the wheels did, and
-(logs from a build with MPC) which controller steered and how long working
-out each turn rate took.
+(logs from a build with MPC) which controller steered (LQR, MPC or a neural
+network) and how long working out each turn rate took.
 --rows prints one line per half second as well. Plain Python, no plotting,
 so it runs on the robot's computer.
 """
@@ -36,7 +36,7 @@ w_top = max(abs(x) for x in w)
 near_top = sum(1 for x in w if abs(x) > 0.98 * w_top and w_top > 0.5) * 0.02
 moving = [(l, r) for l, r in zip(left, right) if l > 5 or r > 5]
 
-by = {"l": "LQR", "m": "MPC"}.get(rows[0].get("follower", ""), "")
+by = {"l": "LQR", "m": "MPC", "n": "a network"}.get(rows[0].get("follower", ""), "")
 print("  path, move %s: %.1f s, %d rows, %.0f mm along%s" % (
     move, t[-1], len(rows), along[-1], ", steered by " + by if by else ""))
 print("  sideways error: start %+.0f mm, largest %.0f mm, end %+.1f mm" % (ey[0], max(abs(e) for e in ey), ey[-1]))
@@ -57,7 +57,10 @@ if "step_us" in rows[0]:
     if us:
         print("  working out the turn rate took: typically %.0f us, 99 in 100 under %.0f us, at most %.0f us" % (
             us[len(us) // 2], us[min(len(us) - 1, int(len(us) * 0.99))], us[-1]))
-    if any(its):
+    if rows[0].get("follower") == "n":
+        print("    network: %d packets steered by it, %d by LQR instead (outside what it was trained on)" % (
+            sum(1 for i in its if i == 0), sum(1 for i in its if i < 0)))
+    elif any(its):
         print("    MPC solver: %d to %d iterations a plan, %d packets steered by LQR instead" % (
             min(abs(i) for i in its if i), max(abs(i) for i in its), sum(1 for i in its if i < 0)))
     waited = sum(1 for r in rows if r["state"] == "w") * 0.02

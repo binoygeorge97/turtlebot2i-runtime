@@ -34,6 +34,9 @@
 //   follow [lqr | mpc [SWING_DEG [LAG_S]]]   which controller steers the paths
 //                  from now on (as --follow, --mpc-swing, --mpc-lag); alone it
 //                  says which. See below
+//   follow nn lqr | follow nn mpc [SWING_DEG [LAG_S]]   a neural network trained
+//                  to answer like that controller steers instead (needs
+//                  --policy-dir). See below
 //   stop           end the current move now
 //   status         one line about everything
 //   clear          allow moves again after a safety stop (the operator's call)
@@ -89,6 +92,18 @@
 // half a degree past SWING_DEG on the floor. 0.26 is what six floor runs
 // measured. See "The turning lag" in control/path_follower.hpp.
 //
+// A neural network can steer in place of either ("follow nn lqr", "follow nn
+// mpc"): control/path_policy.hpp. It was trained to give the turn rate that
+// controller gives, and takes only its place in working out the turn rate:
+// the wheel limits, every stop, the watcher and giving up when lost are the
+// same code as before. --policy-dir DIR names the folder with
+// path_policy_lqr.txt and path_policy_mpc.txt (models/ in the repository);
+// they are read once at the start, and without them "follow nn" is refused.
+// A network steers only with the speed, turn rate limit, weights and swing
+// limit it was trained for, and "follow nn" says so if they differ. A packet
+// where the robot is outside what the network was trained on is steered by
+// LQR, and the path's summary counts those (fallbacks=).
+//
 // Limits that cannot be changed from the command line:
 //   speed     at most 0.10 m/s at the wheel, on the wire too  (kMaxSpeed)
 //   one move  at most 0.30 m or 90 degrees
@@ -136,6 +151,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -363,7 +379,7 @@ struct LogRow {
     std::uint8_t right_10ma;
     std::uint16_t fault_bits;     // FaultBits active in this packet (bumper, cliff, ...)
     char state;            // 'r' driving, 'w' stopped and waiting for the watcher, 'z' sending zero
-    char follower;         // following a path: 'l' LQR, 'm' MPC; else '-'
+    char follower;         // following a path: 'l' LQR, 'm' MPC, 'n' a network; else '-'
     std::int16_t plan_iterations;  // MPC: solver iterations in this packet, negative if it
                                    //   did not finish and LQR steered
     std::uint16_t step_us;         // following a path: what working out the turn rate took
@@ -388,7 +404,7 @@ constexpr std::size_t kLogRowsSpare = 1024;
                  "(--clear-port N | --no-watcher) [--cmd-port N] [--side-min M] "
                  "[--stop-file PATH] [--armed-file PATH] [--budget-s S] [--speed M_PER_S] "
                  "[--lqr-y-tol M] [--lqr-heading-tol DEG] [--follow lqr|mpc] [--mpc-swing DEG] [--mpc-lag S] "
-                 "[--log FILE]\n"
+                 "[--policy-dir DIR] [--log FILE]\n"
                  "  speed is capped at %.2f m/s, the budget at %.0f s\n",
                  argv0, kMaxSpeed, kMaxBudgetS);
     std::exit(2);
@@ -414,6 +430,7 @@ int main(int argc, char** argv) {
     std::string follow = "lqr";
     double mpc_swing = 40.0;
     double mpc_lag = 0.0;
+    std::string policy_dir;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--port" && i + 1 < argc) port_path = argv[++i];
@@ -432,6 +449,7 @@ int main(int argc, char** argv) {
         else if (arg == "--follow" && i + 1 < argc) follow = argv[++i];
         else if (arg == "--mpc-swing" && i + 1 < argc) mpc_swing = std::atof(argv[++i]);
         else if (arg == "--mpc-lag" && i + 1 < argc) mpc_lag = std::atof(argv[++i]);
+        else if (arg == "--policy-dir" && i + 1 < argc) policy_dir = argv[++i];
         else if (arg == "--log" && i + 1 < argc) log_path = argv[++i];
         else usage(argv[0]);
     }
@@ -541,6 +559,44 @@ int main(int argc, char** argv) {
     path_config.mpc.max_swing_deg = mpc_swing;
     path_config.turn_lag_s = mpc_lag;
     control::PathFollower path(path_config);
+    // The networks that can steer in LQR's or MPC's place: read now, never
+    // while driving. One that is missing or wrong only means that "follow nn"
+    // for it is refused.
+    const auto policy_lqr = std::make_unique<control::PathPolicy>();
+    const auto policy_mpc = std::make_unique<control::PathPolicy>();
+    if (!policy_dir.empty()) {
+        for (const bool mpc : {false, true}) {
+            control::PathPolicy& policy = mpc ? *policy_mpc : *policy_lqr;
+            const std::string file = policy_dir + (mpc ? "/path_policy_mpc.txt" : "/path_policy_lqr.txt");
+            std::string why;
+            if (!policy.load_file(file.c_str(), &why)) {
+                std::printf("network: %s not loaded: %s\n", file.c_str(), why.c_str());
+            } else if (policy.training().teacher != (mpc ? control::PolicyTeacher::Mpc
+                                                           : control::PolicyTeacher::Lqr)) {
+                std::printf("network: %s not used: it is a copy of the other controller\n", file.c_str());
+                policy = control::PathPolicy{};
+            } else {
+                const control::PolicyTraining& t = policy.training();
+                std::printf("network: copy of %s from %s, %d numbers, trained for y_tol=%.3f "
+                            "heading_tol=%.1f at %.4f m/s%s\n",
+                            mpc ? "mpc" : "lqr", file.c_str(), policy.parameters(), t.y_tolerance_m,
+                            t.heading_tolerance_deg, t.speed_m_s,
+                            mpc ? format(", swing %.0f to %.0f deg", t.min_swing_deg,
+                                         t.max_swing_deg).c_str() : "");
+            }
+        }
+    }
+    // What steers, in words: lqr, mpc, nn-lqr or nn-mpc.
+    const auto follower_name = [&path]() -> const char* {
+        switch (path.controller()) {
+            case control::PathController::Lqr: return "lqr";
+            case control::PathController::Mpc: return "mpc";
+            case control::PathController::Network:
+                return path.policy().training().teacher == control::PolicyTeacher::Mpc ? "nn-mpc"
+                                                                                       : "nn-lqr";
+        }
+        return "?";
+    };
     int path_step_us = 0;                 // what the last path.update() took
     int path_step_max_us = 0;             // ... and the most on this path
     double path_step_sum_us = 0.0;
@@ -874,13 +930,20 @@ int main(int argc, char** argv) {
 
     auto path_summary = [&](const control::PathReport& r) {
         const bool mpc = r.controller == control::PathController::Mpc;
+        const bool network = r.controller == control::PathController::Network;
+        const bool nn_mpc = network && r.policy_teacher == control::PolicyTeacher::Mpc;
         return format("length=%.3f along=%.3f cross_track=%+.4f heading_error=%+.2f "
                       "largest_cross_track=%.4f at=(%.3f,%+.3f) turned=%+.1f time=%.1f pieces=%d "
                       "by=%s largest_swing=%.1f step_us=%.0f/%d",
                       r.length_m, r.along_m, r.cross_track_m, r.heading_error_deg,
                       r.largest_cross_track_m, r.x_m, r.y_m, r.turned_deg, r.seconds, r.segments,
-                      mpc ? "mpc" : "lqr", r.largest_swing_deg,
+                      mpc ? "mpc" : nn_mpc ? "nn-mpc" : network ? "nn-lqr" : "lqr",
+                      r.largest_swing_deg,
                       path_steps > 0 ? path_step_sum_us / path_steps : 0.0, path_step_max_us) +
+               (network ? format(" network_steps=%d fallbacks=%d", r.policy_steps,
+                                 r.policy_fallbacks) +
+                              (nn_mpc ? format(" lag=%.2f", path.turn_lag_s()) : std::string())
+                        : std::string()) +
                (mpc ? format(" plans=%d fallbacks=%d most_iterations=%d lag=%.2f", r.mpc_plans,
                              r.mpc_fallbacks, r.mpc_most_iterations, path.turn_lag_s())
                     : std::string()) +
@@ -950,6 +1013,12 @@ int main(int argc, char** argv) {
                                          path.max_swing_deg(),
                                          path.mpc().horizon() * path.mpc().config().step_s,
                                          path.turn_lag_s()).c_str()
+                            : path.controller() == control::PathController::Network
+                                ? (path.policy().training().teacher == control::PolicyTeacher::Mpc
+                                       ? format("a network that copies mpc (swing up to %.1f deg, "
+                                                "turning lag %.2f s)",
+                                                path.max_swing_deg(), path.turn_lag_s())
+                                       : std::string("a network that copies lqr")).c_str()
                                 : "lqr");
                 return format("accepted %u", move_id);
             case control::PathFollower::Add::Extended:
@@ -965,6 +1034,16 @@ int main(int argc, char** argv) {
                 return "refused the path has as many pieces as it can hold";
             case control::PathFollower::Add::Ending:
                 return "refused the path is already coming to rest";
+            case control::PathFollower::Add::NoPolicy:
+                return format("refused %s (it was trained for 'lqr %.3f %.0f'%s)",
+                              control::describe(path.policy_fit()),
+                              path.policy().training().y_tolerance_m,
+                              path.policy().training().heading_tolerance_deg,
+                              path.policy().training().teacher == control::PolicyTeacher::Mpc
+                                  ? format(" and a swing limit of %.0f to %.0f degrees",
+                                           path.policy().training().min_swing_deg,
+                                           path.policy().training().max_swing_deg).c_str()
+                                  : "");
             case control::PathFollower::Add::BadAmount:
                 break;
         }
@@ -1149,12 +1228,49 @@ int main(int argc, char** argv) {
             } else if (w == "follow") {
                 // Moves nothing: it only changes what steers the next path.
                 char which[16] = {};
+                char copied[16] = {};
                 double swing = 0.0;
                 double lag = 0.0;
-                const int given = std::sscanf(text.c_str(), "%*s %15s %lf %lf", which, &swing, &lag);
+                int given = std::sscanf(text.c_str(), "%*s %15s %lf %lf", which, &swing, &lag);
                 const std::string name = which;
                 std::string said = "ok";
-                if (given >= 1) {
+                if (name == "nn") {
+                    // "follow nn lqr" or "follow nn mpc [SWING_DEG [LAG_S]]": the
+                    // network that copies that controller. Nothing is changed
+                    // unless all of it can be.
+                    given = std::sscanf(text.c_str(), "%*s %*s %15s %lf %lf", copied, &swing, &lag);
+                    const std::string teacher = copied;
+                    const bool mpc = teacher == "mpc";
+                    const control::PathPolicy& policy = mpc ? *policy_mpc : *policy_lqr;
+                    const double new_swing = given >= 2 ? swing : path.max_swing_deg();
+                    if (path.active()) {
+                        said = "refused busy (the robot is following a path)";
+                    } else if ((!mpc && teacher != "lqr") || (given >= 2 && !mpc) ||
+                               (given >= 2 && (!(swing >= 1.0) || swing > 80.0)) ||
+                               (given == 3 &&
+                                (!(lag >= 0.0) || lag > control::PathFollower::kMaxTurnLagS))) {
+                        said = "refused it is 'follow nn lqr' or 'follow nn mpc [SWING_DEG [LAG_S]]', the "
+                               "swing in [1, 80] degrees, the lag in [0, 0.6] s";
+                    } else if (!policy.loaded()) {
+                        said = format("refused no network that copies %s is loaded (kobuki_drive "
+                                      "--policy-dir DIR, with path_policy_%s.txt in DIR)",
+                                      teacher.c_str(), teacher.c_str());
+                    } else if (const control::PolicyFit fit = path.policy_fit(policy, new_swing);
+                               fit != control::PolicyFit::Ok) {
+                        const control::PolicyTraining& t = policy.training();
+                        said = format("refused %s: it was trained for 'lqr %.3f %.0f'%s, at %.4f m/s "
+                                      "with a turn rate up to %.1f deg/s",
+                                      control::describe(fit), t.y_tolerance_m, t.heading_tolerance_deg,
+                                      mpc ? format(" and a swing limit of %.0f to %.0f degrees",
+                                                   t.min_swing_deg, t.max_swing_deg).c_str() : "",
+                                      t.speed_m_s, t.turn_limit_rad_s * kDegPerRad);
+                    } else {
+                        if (given >= 2) (void)path.set_max_swing_deg(swing);
+                        if (given == 3) (void)path.set_turn_lag_s(lag);
+                        (void)path.set_policy(policy);
+                        (void)path.set_controller(control::PathController::Network);
+                    }
+                } else if (given >= 1) {
                     const bool mpc = name == "mpc";
                     if (path.active()) {
                         said = "refused busy (the robot is following a path)";
@@ -1162,8 +1278,9 @@ int main(int argc, char** argv) {
                                (given >= 2 && (!(swing >= 1.0) || swing > 80.0)) ||
                                (given == 3 &&
                                 (!(lag >= 0.0) || lag > control::PathFollower::kMaxTurnLagS))) {
-                        said = "refused it is 'follow lqr' or 'follow mpc [SWING_DEG [LAG_S]]', the "
-                               "swing in [1, 80] degrees, the lag in [0, 0.6] s";
+                        said = "refused it is 'follow lqr', 'follow mpc [SWING_DEG [LAG_S]]', 'follow nn lqr' "
+                               "or 'follow nn mpc [SWING_DEG [LAG_S]]', the swing in [1, 80] degrees, "
+                               "the lag in [0, 0.6] s";
                     } else {
                         if (given >= 2) (void)path.set_max_swing_deg(swing);
                         if (given == 3) (void)path.set_turn_lag_s(lag);
@@ -1181,6 +1298,21 @@ int main(int argc, char** argv) {
                                         path.mpc().horizon() * c.step_s, path.y_tolerance_m(),
                                         path.heading_tolerance_deg(),
                                         path.turn_rate_limit_rad_s() * kDegPerRad)
+                           : path.controller() == control::PathController::Network
+                               ? format("ok follow=%s a network of %d numbers trained to answer like %s",
+                                        follower_name(), path.policy().parameters(),
+                                        follower_name() + 3) +
+                                     (path.policy().training().teacher == control::PolicyTeacher::Mpc
+                                          ? format(", swing=%.1f lag=%.2f", path.max_swing_deg(),
+                                                   path.turn_lag_s())
+                                          : std::string()) +
+                                     format(", y_tol=%.3f heading_tol=%.1f, turn rate up to %.1f deg/s",
+                                            path.y_tolerance_m(), path.heading_tolerance_deg(),
+                                            path.turn_rate_limit_rad_s() * kDegPerRad) +
+                                     (path.policy_fit() == control::PolicyFit::Ok
+                                          ? std::string()
+                                          : format(" -- BUT a path will be refused: %s",
+                                                   control::describe(path.policy_fit())))
                                : format("ok follow=lqr y_tol=%.3f heading_tol=%.1f", path.y_tolerance_m(),
                                         path.heading_tolerance_deg());
                     if (given >= 1) std::printf("%s\n", said.c_str());
@@ -1224,14 +1356,15 @@ int main(int argc, char** argv) {
                            clearance.has_sides() ? "yes" : "no",
                            path.active() ? path.cross_track_m() : 0.0,
                            path.active() ? path.heading_error_deg() : 0.0,
-                           path.controller() == control::PathController::Mpc ? "mpc" : "lqr"));
+                           follower_name()));
             } else if (w == "quit" && fields == 1) {
                 commands.reply(from, "ok quitting");
                 quit = true;
             } else {
                 commands.reply(from, "refused unknown command (fwd M, turn DEG, vel M_PER_S DEG_PER_S, "
                                      "line M [OFFSET_M], arc RADIUS_M DEG, lqr [Y_TOL_M HEADING_TOL_DEG], "
-                                     "follow [lqr | mpc [SWING_DEG [LAG_S]]], stop, status, clear, quit)");
+                                     "follow [lqr | mpc [SWING_DEG [LAG_S]] | nn lqr | nn mpc [SWING_DEG [LAG_S]]], "
+                                     "stop, status, clear, quit)");
             }
         }
         if (quit) break;
@@ -1517,8 +1650,10 @@ int main(int argc, char** argv) {
                      active_fault_bits(),
                      !driving ? 'z' : (path.active() && path_waiting) ? 'w' : 'r',
                      !path.active() ? '-'
-                         : path.controller() == control::PathController::Mpc ? 'm' : 'l',
+                         : path.controller() == control::PathController::Mpc ? 'm'
+                         : path.controller() == control::PathController::Network ? 'n' : 'l',
                      static_cast<std::int16_t>(!path.active() ? 0
+                                                   : path.policy_fell_back() ? -1
                                                    : path.mpc_fell_back() ? -path.mpc_iterations()
                                                                           : path.mpc_iterations()),
                      static_cast<std::uint16_t>(path.active() ? path_step_us : 0)});
