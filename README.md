@@ -89,6 +89,9 @@ tools/teleop_server.cpp    keyboard driving: passes the page's requests to
 teleop/                    the keyboard driving page (runs in a browser on the laptop)
 python/tb_recording.py     reads a recording in Python (Kaggle, Colab)
 python/check_recording.py  checks a recording with plain Python (runs on the NUC)
+python/twin/               fits models of the robot to the drive logs: a delay plus a lag,
+                           and a small recurrent network (docs/twin.md)
+extras/ident/              drives that vary speed and turn rate, as data for those models
 viewer/                    the viewer's web page (runs in a browser on the laptop)
 tools/fake_kobuki.cpp      a simulated Kobuki on a pseudo terminal
 tools/kobuki_drive.cpp     the long-running drive program (moves on request)
