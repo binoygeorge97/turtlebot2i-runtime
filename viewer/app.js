@@ -518,7 +518,11 @@ function updatePanels() {
   if (!connected) { link.textContent = 'Disconnected, retrying'; link.className = 'pill down'; }
   else if (!fresh) { link.textContent = 'Connected, no data yet'; link.className = 'pill wait'; }
   else if (!state.base.alive) { link.textContent = 'Drive program not running'; link.className = 'pill wait'; }
+  else if (state.base.simulated) { link.textContent = 'Simulation, not the real robot'; link.className = 'pill sim'; }
   else { link.textContent = 'Live'; link.className = 'pill live'; }
+  // The numbers on the page are a simulator's for as long as the last data seen was.
+  const simulated = Boolean(connected && state && state.base.seen && state.base.simulated);
+  $('sim-banner').hidden = !simulated;
 
   robot.setGhost(!(connected && fresh && state.base.alive));
   if (!state) return;
@@ -533,7 +537,7 @@ function updatePanels() {
 
   if (base.seen) {
     const percent = Math.min(100, Math.max(0, ((base.battery_v - 13.2) / (16.7 - 13.2)) * 100));
-    setText('battery', `${base.battery_v.toFixed(1)} V`, percent < 15 ? 'bad' : '');
+    setText('battery', `${base.battery_v.toFixed(1)} V` + (base.simulated ? '  (simulated)' : ''), percent < 15 ? 'bad' : '');
     $('battery-bar').style.width = `${percent}%`;
     $('battery-bar').style.background = percent < 15 ? 'var(--bad)' : percent < 35 ? 'var(--warn)' : 'var(--good)';
     setText('charger', base.charger);
@@ -596,7 +600,8 @@ function updatePanels() {
   setText('picture-rate', pictureMode === 'colour' ? `${rates.pictures.toFixed(0)} pictures/s` : `${rates.depths.toFixed(0)} depth frames/s`);
   if (performance.now() - lastPictureAt > 3000 && pictureMode === 'colour') {
     $('picture-note').hidden = false;
-    $('picture-note').textContent = cam.colour_alive ? 'Waiting for the camera…' : 'No colour picture from the robot';
+    $('picture-note').textContent = cam.colour_alive ? 'Waiting for the camera…'
+      : (base.simulated ? 'This simulation has no camera' : 'No colour picture from the robot');
   }
 }
 setInterval(updatePanels, 100);

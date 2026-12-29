@@ -74,7 +74,8 @@ struct BaseSample {
     std::uint8_t watcher_fresh = 0;    // heard from it within 300 ms
     std::uint8_t watcher_clear = 0;
     std::uint8_t watcher_has_sides = 0;
-    std::uint8_t reserved = 0;
+    std::uint8_t simulated = 0;        // 1 = a pretend base (a simulator), not the real robot.
+                                       // Was a spare byte, so the layout is unchanged
     std::uint16_t nearest_mm = 0;      // as the drive program last heard them; 0 = nothing seen
     std::uint16_t left_mm = 0;
     std::uint16_t right_mm = 0;

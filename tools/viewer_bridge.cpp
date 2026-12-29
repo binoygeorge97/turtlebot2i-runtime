@@ -340,15 +340,26 @@ int main(int argc, char** argv) {
         }
     };
 
-    // A viewer that has just connected gets everything it missed.
-    server.on_viewer([&](int viewer_id) {
+    // "hello" tells a viewer to forget the map and path it has: the whole of
+    // both follows. Sent to a viewer that has just connected, and to all of
+    // them (viewer_id -1) when the bridge itself starts the map again.
+    const auto send_hello = [&](int viewer_id) {
         char hello[256];
         const int n = std::snprintf(hello, sizeof(hello),
                                     "{\"type\":\"hello\",\"protocol\":%d,\"mapping\":%s,"
                                     "\"wheel_base_m\":%.3f,\"wheel_radius_m\":%.3f}",
                                     telemetry::kProtocolVersion, options.map ? "true" : "false",
                                     kobuki::kWheelBaseM, kobuki::kWheelRadiusM);
-        server.send(viewer_id, telemetry::WebServer::Kind::Text, hello, static_cast<std::size_t>(n), false);
+        if (viewer_id < 0) {
+            server.broadcast(telemetry::WebServer::Kind::Text, hello, static_cast<std::size_t>(n), false);
+        } else {
+            server.send(viewer_id, telemetry::WebServer::Kind::Text, hello, static_cast<std::size_t>(n), false);
+        }
+    };
+
+    // A viewer that has just connected gets everything it missed.
+    server.on_viewer([&](int viewer_id) {
+        send_hello(viewer_id);
         send_map_block(grid->known(), viewer_id);
         send_path(0, viewer_id);
         next_camera = 0;   // and a picture straight away
@@ -373,6 +384,21 @@ int main(int argc, char** argv) {
             const std::uint64_t writes = base_reader.writes();
             if (base_reader.load(sample)) {
                 base_writes = writes;
+                // A pretend base and the real one do not share a floor. When
+                // the data changes from one to the other, the map and path
+                // drawn so far belong to the wrong world: start again.
+                if (base_seen && (sample.simulated != 0) != (base.simulated != 0)) {
+                    grid->clear();
+                    path.clear();
+                    path_sent = 0;
+                    map_frame = MapFrame{};
+                    map_restarts_seen = 0;
+                    history = PoseHistory{};
+                    scans_integrated = 0;
+                    send_hello(-1);
+                    std::printf("the base is now %s: map and path started again\n",
+                                sample.simulated ? "a simulated one" : "the real robot");
+                }
                 base = sample;
                 base_seen = true;
                 pose = map_frame.apply(base);
@@ -499,7 +525,7 @@ int main(int argc, char** argv) {
             const int n = std::snprintf(
                 text, sizeof(text),
                 "{\"type\":\"state\",\"t\":%.3f,"
-                "\"base\":{\"seen\":%s,\"alive\":%s,\"age_ms\":%.0f,\"x\":%.4f,\"y\":%.4f,\"heading\":%.5f,"
+                "\"base\":{\"seen\":%s,\"alive\":%s,\"simulated\":%s,\"age_ms\":%.0f,\"x\":%.4f,\"y\":%.4f,\"heading\":%.5f,"
                 "\"v\":%.4f,\"w\":%.4f,\"v_target\":%.4f,\"w_target\":%.4f,\"distance\":%.3f,"
                 "\"battery_v\":%.1f,\"charger\":\"%s\",\"bumper\":%d,\"cliff\":%d,\"wheel_drop\":%d,"
                 "\"faults_active\":%d,\"faults_latched\":%d,\"fault_text\":\"%s\",\"link_ok\":%s,"
@@ -516,6 +542,7 @@ int main(int argc, char** argv) {
                 "\"scans\":%llu,\"skipped\":%llu,\"uptime_s\":%.0f}}",
                 seconds(now),
                 base_seen ? "true" : "false", base_alive ? "true" : "false",
+                base.simulated ? "true" : "false",
                 base_seen ? core::ns_to_ms(now - base.stamp_ns) : 0.0,
                 pose.x_m, pose.y_m, pose.heading_rad,
                 base.v_measured_m_s, base.w_measured_rad_s, base.v_target_m_s, base.w_target_rad_s,

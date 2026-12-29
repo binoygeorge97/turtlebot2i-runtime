@@ -9,6 +9,7 @@
   --good: #3fb950;
   --warn: #d29922;
   --bad: #f85149;
+  --sim: #bc8cff;
   --accent: #58a6ff;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   font-size: 13px;
@@ -33,6 +34,10 @@ h2 { margin: 0 0 6px; font-size: 11px; font-weight: 600; letter-spacing: 0.08em;
         border: 1px solid transparent; }
 .pill.live { color: var(--good); border-color: rgba(63, 185, 80, 0.5); background: rgba(63, 185, 80, 0.12); }
 .pill.wait { color: var(--warn); border-color: rgba(210, 153, 34, 0.5); background: rgba(210, 153, 34, 0.12); }
+.pill.sim { color: var(--sim); border-color: rgba(188, 140, 255, 0.55); background: rgba(188, 140, 255, 0.14); }
+#sim-banner { position: fixed; top: 56px; left: 50%; transform: translateX(-50%); z-index: 5;
+  padding: 6px 16px; border-radius: 8px; font-size: 13px; font-weight: 600; pointer-events: none;
+  color: var(--sim); border: 1px solid rgba(188, 140, 255, 0.55); background: rgba(34, 24, 54, 0.92); }
 .pill.down { color: var(--bad); border-color: rgba(248, 81, 73, 0.5); background: rgba(248, 81, 73, 0.12); }
 
 button { font: inherit; color: var(--text); background: #1c232d; border: 1px solid var(--line);

@@ -18,6 +18,10 @@
 
 #pragma once
 
+#include <climits>
+#include <cstdlib>
+#include <cstring>
+
 #include "control/drive_status.hpp"
 #include "control/messages.hpp"
 #include "telemetry/pose_integrator.hpp"
@@ -26,6 +30,17 @@
 #include "telemetry/topics.hpp"
 
 namespace tb::telemetry {
+
+// True if `port_path` is a pseudo terminal: what a pretend base such as
+// fake_kobuki gives the drive program in place of the real robot's serial
+// port. The drive program uses this to mark what it publishes as simulated,
+// so that nobody watching mistakes a simulation for the robot.
+inline bool is_pseudo_terminal(const char* port_path) noexcept {
+    if (port_path == nullptr || port_path[0] == '\0') return false;
+    char resolved[PATH_MAX];
+    const char* path = ::realpath(port_path, resolved) != nullptr ? resolved : port_path;
+    return std::strncmp(path, "/dev/pts/", 9) == 0;
+}
 
 // The part with no I/O, so tests can check it.
 inline BaseSample to_sample(const control::BaseState& state, const PoseIntegrator& pose) noexcept {
@@ -92,9 +107,13 @@ public:
         return newest_ok && history_ok;
     }
 
+    // Call once, before publishing, if the base is a pretend one.
+    void set_simulated(bool simulated) noexcept { simulated_ = simulated; }
+
     void publish(const control::BaseState& state) noexcept {
         advance(state);
-        const BaseSample sample = to_sample(state, pose_);
+        BaseSample sample = to_sample(state, pose_);
+        sample.simulated = simulated_ ? 1 : 0;
         writer_.store(sample);
         history_.push(sample);
     }
@@ -103,6 +122,7 @@ public:
         advance(state);
         BaseSample sample = to_sample(state, pose_);
         add_drive_status(sample, status);
+        sample.simulated = simulated_ ? 1 : 0;
         writer_.store(sample);
         history_.push(sample);
     }
@@ -123,6 +143,7 @@ private:
     ShmWriter<BaseSample> writer_;
     ShmHistoryWriter<BaseSample, kBaseHistory> history_;
     PoseIntegrator pose_;
+    bool simulated_ = false;
 };
 
 }  // namespace tb::telemetry
