@@ -626,8 +626,8 @@ log's resolution. No packet was left to LQR. The copy of MPC holds the swing
 limit to a tenth of a degree, on the robot that turns late too once it is
 told of the lag (15.0 and 8.0 degrees, like MPC). The times are on a 2.1 GHz
 Xeon: the network answers in about an eighth of the time MPC's plan takes.
-On the robot's Celeron MPC took 0.8 to 1.0 ms; the network's time there has
-not been measured.
+On the robot's Celeron the same simulation gave 14 us for the copy of LQR
+(LQR itself 3 us) and 30 us for the copy of MPC (MPC itself 0.8 ms).
 
 What this result is, and is not:
 
@@ -643,7 +643,57 @@ What this result is, and is not:
   with these weights at this speed, and has to be trained again for others.
   A controller trained against a model of the robot instead of against a
   teacher is the step after this.
-- **It has not been driven on the real robot yet.**
+- **On the robot it has driven five paths, once each.** They are below.
+  The controllers' own drives were two days earlier, so a gap between a
+  network and its controller there is partly the robot not repeating itself.
+
+### On the robot
+
+2026-12-29, lab carpet, 0.0375 m/s, keen weights (`lqr 20 20`), build
+`42f0a46`. Each network drove a path its controller had driven on
+2026-12-27, from the same place. Distances and angles are the robot's own
+estimate from its wheels and gyro. Nothing was measured with a tape.
+
+| Path | Steered by | Swing | Within 1 cm after | Past the line | Working out one turn rate |
+| --- | --- | --- | --- | --- | --- |
+| Line 1.5 m, 10 cm to the right, open area | LQR | 26.6 degrees | 29.9 cm | | |
+| | its copy | 26.4 | 30.1 cm (8.5 s) | 1.1 mm | 15 us |
+| The same line | MPC | 26.0 | 30.3 cm (8.6 s) | 1.1 mm | 0.8 ms |
+| | its copy | 26.3 | 30.4 cm (8.6 s) | 1.1 mm | 31 us |
+| Line 2 m, 10 cm to the right, aisle | MPC, swing up to 8 | 8.3 | 66.8 cm (18.0 s) | 0.0 mm | 0.8 ms |
+| | its copy | 8.4 | 67.1 cm (18.1 s) | 0.4 mm | 30 us |
+| Line 1 m, 5 cm to the left, wheels up | MPC, swing up to 15 | 14.5 | | | 0.8 ms |
+| | its copy | 14.3 | 21.8 cm (6.0 s) | 0.8 mm | 31 us |
+
+![Each controller and its network copy on the robot](docs/network_copies_robot.png)
+
+On the line, the 45 degree arc of 1 m radius to the right and the second
+line, MPC was never more than 0.5 mm from the path and its copy never more
+than 0.7 mm. Both ended 1.217 m ahead and 0.503 m to the right after
+138.3 cm in 37.3 s. The copy ended 0.35 degrees off the path's direction,
+MPC 0.09 degrees. That is the largest difference of the day.
+
+- **The network steered every packet.** 10 017 packets over the five paths,
+  none left to LQR, no fault, no safety stop, no pause by the watcher.
+- **Each copy's drive lies on its controller's.** Laid over each other in
+  time, the sideways errors of the two drives are never more than 0.5 mm
+  apart (LQR), 0.3 mm (MPC), 1.1 mm (MPC with the swing limit of 8) and
+  0.4 mm (the curve).
+- **The swing limit of 8 degrees was overrun by 0.4 degrees, MPC's by
+  0.3.** That is the turning lag (above), which neither was told of here.
+- **The network's time is the same on every packet.** 30 us typically and
+  at most 151 us for the copy of MPC, where MPC took 0.8 ms typically and
+  up to 2.4 ms.
+
+The logs are `nn_run*.csv`, rows N1 to N5 of the runs index. The figure is
+from them and the controllers' logs:
+
+```bash
+extras/path_policy/plot_copy.py --seconds 30 --title "..." nn_run2_floor_lqr.csv robot.png \
+    "LQR:lqr_runB2_keen_20_20_line150_-10_drive.csv@3:1" \
+    "MPC:mpc_run4_open_keen_noswinglimit_line150_-10_drive.csv@3:nn_run3_floor_mpc40.csv@1" \
+    "MPC, swing up to 8:mpc_run3_floor_keen_swing8_line200_-10_drive.csv@2:nn_run4_floor_mpc8.csv@1:8"
+```
 
 ## The drive log as data
 

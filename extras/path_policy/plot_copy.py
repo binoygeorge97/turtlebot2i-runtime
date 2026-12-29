@@ -2,13 +2,19 @@
 """Draws a controller and the network that copies it on the same path, from
 kobuki_drive's --log file.
 
-usage: plot_copy.py LOG.csv OUT.png TITLE:TEACHER_MOVE:NETWORK_MOVE[:SWING_DEG] ...
+usage: plot_copy.py [--title TEXT] [--seconds N] LOG.csv OUT.png
+                    TITLE:TEACHER_MOVE:NETWORK_MOVE[:SWING_DEG] ...
 
 One column per pair. Rows: sideways error, heading error, the turn rate asked
 for, and how far the network's drive was from its teacher's. Needs matplotlib,
 so it is for the laptop, not the robot.
 
   plot_copy.py nn.csv copy.png "LQR:1:2" "MPC, swing up to 15:5:6:15" "MPC, swing up to 8:7:8:8"
+
+A move written FILE@MOVE is read from that log, not from LOG.csv. That is for
+runs on the robot, where the controller and its copy drove on different days:
+
+  plot_copy.py --title "On the robot" nn_run2.csv robot.png "LQR:lqr_runB2.csv@3:1"
 """
 import csv
 import sys
@@ -24,17 +30,37 @@ TEXT = "#191919"
 SECOND = "#666666"
 GRID = "#e6e6e6"
 SECONDS = 24.0
+HEADING = "A line 2 m long and 10 cm to the right: each controller and its network copy"
 
-if len(sys.argv) < 4:
+args = sys.argv[1:]
+while args and args[0] in ("--title", "--seconds"):
+    if len(args) < 2:
+        sys.exit(__doc__)
+    if args[0] == "--title":
+        HEADING = args[1]
+    else:
+        SECONDS = float(args[1])
+    args = args[2:]
+if len(args) < 3:
     sys.exit(__doc__)
-log, out, pairs = sys.argv[1], sys.argv[2], [p.split(":") for p in sys.argv[3:]]
-rows = [r for r in csv.DictReader(open(log)) if r["kind"] == "p" and r["state"] == "r"]
+log, out, pairs = args[0], args[1], [p.split(":") for p in args[2:]]
+logs = {}
 
 
-def run(move):
-    mine = [r for r in rows if r["move"] == move]
+def path_rows(name):
+    """The rows of a log in which a path was being driven. Logs older than the
+    state column have no paused rows to leave out."""
+    if name not in logs:
+        logs[name] = [r for r in csv.DictReader(open(name))
+                      if r["kind"] == "p" and r.get("state", "r") == "r"]
+    return logs[name]
+
+
+def run(spec):
+    name, move = spec.rsplit("@", 1) if "@" in spec else (log, spec)
+    mine = [r for r in path_rows(name) if r["move"] == move]
     if not mine:
-        sys.exit("no path with move number %s in %s" % (move, log))
+        sys.exit("no path with move number %s in %s" % (move, name))
     t0 = float(mine[0]["t_s"])
     return {
         "t": np.array([float(r["t_s"]) - t0 for r in mine]),
@@ -81,12 +107,13 @@ for row in range(4):
         for side in ("left", "bottom"):
             ax.spines[side].set_color(GRID)
         ax.tick_params(length=0)
+reach = max(1.0, np.ceil(max(np.abs(line.get_ydata()).max() for ax in axes[3] for line in ax.lines)))
 for ax in axes[3]:
-    ax.set_ylim(-1.0, 1.0)
+    ax.set_ylim(-reach, reach)
 fig.legend(handles=[plt.Line2D([], [], color=TEACHER, linewidth=4.0, label="The controller itself"),
                     plt.Line2D([], [], color=NETWORK, linewidth=1.5, label="The network that copies it")],
            loc="upper left", bbox_to_anchor=(0.06, 0.965), ncols=2, frameon=False, fontsize=9.5)
-fig.suptitle("A line 2 m long and 10 cm to the right: each controller and its network copy",
+fig.suptitle(HEADING,
              x=0.065, y=0.99, ha="left", fontsize=12, color=TEXT)
 fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.945))
 fig.savefig(out, dpi=170, facecolor="white")
