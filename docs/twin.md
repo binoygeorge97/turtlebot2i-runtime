@@ -37,6 +37,8 @@ python3 python/twin/identify.py --logs <folder with the logs> --index runs_index
     --test 4,M4,M5 --val A --exclude 1,M1 --out twin_out
 ```
 
+`--logs` and `--index` may be given several times, once per folder of logs.
+
 `drive_logs.py`, `fitted_model.py` and `evaluate.py` need numpy only;
 `--no-gru` fits and scores without PyTorch.
 
@@ -107,8 +109,101 @@ What this says:
 - **One carpet, one battery state** (15.5 to 15.8 V), about a dozen starts from rest.
 
 A controller trained through a model finds the model's mistakes and uses
-them. So the varied drives come before any DPC, and before the S4 comparison:
-on these runs a third model would land on the same floor as the other two.
+them. So the varied drives came before any DPC; the next section has them.
+
+## Second fit: with the identification drives of 2026-12-29
+
+Eleven drives of varied commands were played on the lab carpet (below), 6.4
+minutes on the floor in 15 runs, every one to its end with no fault or stop
+and every step 20 ms. Fitted to the eight runs used before plus twelve of
+the new ones (20 runs, 8.7 minutes), stopped by LQR run A and one random
+drive, and tested on runs never fitted to: the two random drives held back
+for this (`Trand5`, `Trand6`) and the three from the first fit.
+
+```bash
+python3 python/twin/identify.py --logs <logs of 12-27> --index runs_index.csv \
+    --logs <logs of 12-29> --index twin_runs_index.csv \
+    --test Trand5,Trand6,4,M4,M5 --val A,Trand4 --exclude 1,M1,T0 --out twin_out
+```
+
+RMS error of the predicted pose on the two held-back random drives (83 s,
+forward speed 25 to 50 mm/s, turn rate up to 6.2 deg/s, changing every 0.3
+to 2 s):
+
+| Model | 1 s ahead | 2 s ahead | 6 s ahead |
+|---|---|---|---|
+| Kinematics only | 1.1 mm, 0.84 deg | 1.5 mm, 1.12 deg | 3.4 mm, 1.10 deg |
+| Fitted lag | 0.5 mm, 0.26 deg | 0.7 mm, 0.38 deg | 1.7 mm, 0.44 deg |
+| GRU, 32 units (three seeds) | 0.4 to 0.5 mm, 0.23 to 0.25 deg | 0.7 to 0.8 mm, 0.25 to 0.31 deg | 1.7 to 2.1 mm, 0.46 to 0.74 deg |
+| Fitted + GRU correction (three seeds) | 0.4 to 0.5 mm, 0.24 to 0.25 deg | 0.6 to 0.7 mm, 0.29 deg | 1.5 to 1.8 mm, 0.41 to 0.63 deg |
+
+The same drives, predicted by the models of the first fit, which had seen one
+speed and smooth turns only:
+
+| Model, fitted to the 12-27 runs only | 1 s ahead | 2 s ahead | 6 s ahead |
+|---|---|---|---|
+| Fitted delay + lag | 0.5 mm, 0.33 deg | 0.7 mm, 0.48 deg | 1.8 mm, 0.60 deg |
+| GRU (three seeds) | 0.5 to 0.6 mm, 0.31 to 0.35 deg | 0.8 to 0.9 mm, 0.44 to 0.46 deg | 2.2 to 2.5 mm, 0.92 to 1.09 deg |
+| Fitted + GRU correction (three seeds) | 0.5 to 0.6 mm, 0.30 to 0.31 deg | 0.7 to 0.8 mm, 0.40 to 0.44 deg | 1.6 to 2.1 mm, 0.48 to 0.69 deg |
+
+![A held-back random drive against the models, and the scores](twin_robot_fit.png)
+
+What this says:
+
+- **The varied drives mattered most for the network.** Trained on the old
+  runs alone, the plain network was worse than the fitted model on the random
+  drives (about 1.0 against 0.6 degrees, 6 s ahead). With the new drives its
+  heading error roughly halves. On the old path-following runs it stays
+  about where it was (1.7 mm and 0.7 degrees 6 s ahead, against 1.4 to 1.6
+  mm and 0.55 to 0.76 degrees).
+- **The network still does not beat the fitted lag, 6 s ahead.** All three
+  model kinds end within about 2 mm and 0.4 to 0.7 degrees, and the spread
+  between seeds is as large as any lead. One and two seconds ahead the
+  networks are a little better in heading (0.3 against 0.4 degrees at 2 s).
+- **Setting off from rest is still where a network helps.** In all 14 new
+  starts the wheels did nothing for exactly 7 steps (0.14 s), then picked
+  up. Over the five held-back starts the first second is 4.1 mm off for the
+  fitted lag, 1.0 to 1.6 mm for the plain network and 0.4 to 2.9 mm for the
+  correction network.
+- **Dead time and lag can now be told apart, and there is no dead time to
+  see.** Turn rate follows the (ramped) command as a lag of 0.25 s, gain
+  0.99; forward speed as a lag of 0.16 s, gain 1.01. A dead time of 0.08 s
+  with a shorter lag, which fitted the old runs equally well, now fits 18%
+  worse. The total lateness is the same as the MPC work found (0.08 + 0.18
+  s); it is the split that differs. The 0.14 s at a start is something else:
+  it happens only from rest.
+- **The robot holds what it is asked.** On the steady stretches the forward
+  speed was within 2.5% of the command at 25, 30, 37.5, 45 and 50 mm/s, and
+  the turn rate on the spot within 4% at 12.5, 18.7 and 24.9 deg/s.
+- **Whole drives on commands alone favour the simple model.** Over the 41 s
+  of each random drive the fitted lag ends 2 and 17 mm and 1.1 and 1.3
+  degrees from the log, about where kinematics alone ends. The networks end
+  3 to 94 mm and 0.4 to 7.5 degrees off, different for every seed. They were
+  trained on 3 s stretches and drift when left alone far longer.
+- **The floor under all of them is the sensors.** Every model leaves about 1
+  mm/s and 0.75 deg/s per step unexplained, the same for all. Gyro and
+  wheels disagreed by 0.2 to 1.4 degrees over each 41 s random drive.
+
+### What this fit still cannot support
+
+- **A narrow envelope**: wheels between 0.025 and 0.05 m/s, forward only, up
+  to 6.2 deg/s while driving and 25 deg/s on the spot. Nothing outside it.
+- **Ramped commands.** `kobuki_drive` ramps each wheel while steering by
+  request, so nothing here says how the robot answers a sharper step.
+- **One session.** The held-back drives are from the same hour, carpet strip
+  and battery (15.6 to 15.7 V) as the ones fitted to. They test new command
+  sequences, not another day or floor.
+- **No outside measurement.** Poses are the robot's own wheel and gyro
+  estimates. Where the robot really ended was not taped.
+- One base packet was lost in the standstill after the sweep; the loader
+  drops the 11 rows after it. No packet was lost while driving.
+
+For training a controller through the model, the correction network on top
+of the fitted lag is the candidate: it starts as the fitted model, is never
+clearly worse than it over the 6 s a controller plans, is better at starts,
+and its seeds agree with each other at least as well as the plain network's. The
+fitted lag alone is the check to keep beside it: a controller that only
+works through the network has found the network's mistakes.
 
 ## The identification drives
 
@@ -150,13 +245,24 @@ is a move in the drive program that plays a sequence without the ramp.
 
 On the simulated robot (2026-12-28) all six drives ran to their end, and an
 obstacle, a silent watcher, a bumper press, the motion budget and a killed
-script each ended one at once. Not yet driven on the robot.
+script each ended one at once.
+
+On the robot (2026-12-29): `speeds` with the wheels up, then on the carpet
+`spins`, `speeds`, `turns`, `sweep`, `starts` and `random` with seeds 1 to
+6, each from the same start after a look through the camera. All ran to
+their end; the obstacle watcher read clear on every line and no stop, fault
+or refusal occurred. `drive_recorder` ran beside every drive (camera frames
+for a later map) and cost the drive loop nothing: no frame late, no base
+sample missed, every step 20 ms. The random drives ended within 5 cm and 3
+degrees of their plain-geometry plans.
 
 ## Next
 
-1. Drive the identification set on the robot (wheels up first), with two
-   random drives held back for testing.
-2. Fit again. Then the comparison the plan asks for has something to find:
-   kinematics, delay + lag, GRU, S4, and the last two as corrections.
-3. Only then train a controller through the model, and compare it with LQR
-   and MPC on the three paths already driven.
+1. Train a controller through the model (differentiable predictive control)
+   and compare it with LQR and MPC on the three paths already driven, in
+   simulation first.
+2. The S4 comparison from the plan, if wanted for the ablation: on this data
+   it would land on the same floor as the other models.
+3. If sharper commands are needed: a move in the drive program that plays a
+   sequence without the wheel ramp, and a tape measurement of where the
+   robot ends, to settle gyro against wheels.

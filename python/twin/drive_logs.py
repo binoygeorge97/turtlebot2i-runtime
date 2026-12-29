@@ -70,9 +70,16 @@ def read_log(path: str) -> dict[int, dict[str, np.ndarray]]:
 def run_from_rows(name: str, rows: dict[str, np.ndarray], info: dict | None = None) -> Run:
     base_ms = rows["base_ms"].astype(np.int64)
     steps = np.diff(base_ms) % 65536
+    info = dict(info or {})
     if len(steps) and np.any(steps != 20):
-        # A lost packet would shift everything after it by one step.
-        raise ValueError(f"{name}: {int(np.sum(steps != 20))} base steps are not 20 ms")
+        # A lost packet would shift everything after it by one step. In the
+        # stop after a move (kind f, the robot already at rest) the rows from
+        # the gap on are dropped; anywhere else the run is refused.
+        gap = int(np.argmax(steps != 20)) + 1
+        if np.any(rows["kind"][gap - 1:] != "f"):
+            raise ValueError(f"{name}: {int(np.sum(steps != 20))} base steps are not 20 ms")
+        info["rows_dropped_after_gap"] = len(base_ms) - gap
+        rows = {key: values[:gap] for key, values in rows.items()}
     left = rows["left_mm_s"] / 1000.0
     right = rows["right_mm_s"] / 1000.0
     heading = np.deg2rad(rows["gyro_heading_deg"])
@@ -86,7 +93,7 @@ def run_from_rows(name: str, rows: dict[str, np.ndarray], info: dict | None = No
     y = np.stack([0.5 * (left + right), w], axis=1)
     return Run(name=name, u=u, y=y, left=left, right=right,
                w_enc=(right - left) / WHEEL_BASE_M, heading=heading,
-               kind=rows["kind"], info=info or {})
+               kind=rows["kind"], info=info)
 
 
 def load_indexed_runs(folder: str, index: str) -> dict[str, Run]:

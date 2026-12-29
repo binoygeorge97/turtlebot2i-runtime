@@ -5,7 +5,8 @@
         --test 4,M4,M5 --val A --exclude 1,M1 --out twin_out
 
     --logs DIR       folder with the drive program's --log files
-    --index FILE     the run index in that folder (which move of which file is a run)
+    --index FILE     the run index in that folder (which move of which file is a run);
+                     the pair may be given several times, for several folders
     --log FILE       a log without an index: every move in it becomes a run named
                      FILE#MOVE (may be given several times)
     --test A,B       runs held back for scoring; never fitted to
@@ -67,8 +68,8 @@ def end_error(model, runs: list[Run]) -> dict:
 
 def main() -> int:
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("--logs")
-    a.add_argument("--index")
+    a.add_argument("--logs", action="append", default=[])
+    a.add_argument("--index", action="append", default=[])
     a.add_argument("--log", action="append", default=[])
     a.add_argument("--test", type=names, required=True)
     a.add_argument("--val", type=names, default=[])
@@ -81,8 +82,10 @@ def main() -> int:
     o = a.parse_args()
 
     runs: dict[str, Run] = {}
-    if o.logs and o.index:
-        runs.update(load_indexed_runs(o.logs, o.index))
+    if len(o.logs) != len(o.index):
+        a.error("give one --index for every --logs")
+    for folder, index in zip(o.logs, o.index):
+        runs.update(load_indexed_runs(folder, index))
     for path in o.log:
         runs.update(load_log_moves(path))
     for wanted in o.test + o.val + o.exclude:

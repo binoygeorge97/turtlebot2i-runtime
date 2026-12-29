@@ -105,8 +105,11 @@ def draw(models: dict, scores: dict, test_runs: list, path: str) -> str:
         ax.grid(axis="x", visible=False)
         if col == 1:
             ax.legend(frameon=False, fontsize=8.5, labelcolor=INK, loc="upper left")
+    asked = np.concatenate([r.u for r in test_runs])
     fig.text(0.06, 0.012, "Bars: mean over the networks' seeds, the line on a bar shows the lowest and highest seed. "
-             "All runs at 0.0375 m/s on the lab carpet.", fontsize=8.5, color=MUTED)
+             f"Held-back runs: {', '.join(r.name for r in test_runs)}; asked for up to "
+             f"{asked[:, 0].max() * 1000:.1f} mm/s forward and {np.rad2deg(np.abs(asked[:, 1]).max()):.1f} deg/s of turn.",
+             fontsize=8.5, color=MUTED)
     fig.savefig(path, facecolor="white")
     plt.close(fig)
     return path
