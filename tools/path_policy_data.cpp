@@ -505,6 +505,12 @@ void print_drive(const char* who, const Drive& d) {
 
 int check(const Setup& s, const PathPolicy& policy, long samples, std::uint64_t seed) {
     const PolicyTraining& t = policy.training();
+    if (t.teacher == PolicyTeacher::Dpc) {
+        // It copies nothing, so there is no teacher to measure it against.
+        std::fprintf(stderr, "this network was trained through a model of the robot, not as a copy: "
+                             "python/dpc/compare.py measures it\n");
+        return 1;
+    }
     std::printf("network: copy of %s, %d layers (", t.teacher == PolicyTeacher::Mpc ? "MPC" : "LQR",
                 policy.layers());
     for (int l = 0; l < policy.layers(); ++l) std::printf("%s%d", l ? ", " : "", policy.width(l));

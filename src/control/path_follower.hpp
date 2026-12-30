@@ -95,6 +95,13 @@
 // was trained on, or where its answer is not a number, is steered by the LQR
 // law and counted.
 //
+// The network need not be a copy. One trained by driving a model of the
+// robot ("teacher dpc": python/dpc, docs/dpc.md) takes the same place, under
+// the same checks. It is given the errors as they are, never with the
+// turning lag's look-ahead: the model it was trained through turns late, so
+// allowing for that is part of what it learned. It can be given how fast the
+// heading error is changing instead (control/path_policy.hpp).
+//
 // The output goes through DriveCorrector like any other velocity request.
 // Pure: no I/O, no clock. Stops for safety are not decided here; whoever
 // owns the port calls abort().
@@ -128,7 +135,7 @@ enum class PolicyFit : std::uint8_t {
     TurnLimit,   // trained for another turn rate limit
     Weights,     // trained with other weights (y_tolerance, heading_tolerance)
     Horizon,     // (copy of MPC) trained on another look-ahead than MPC's here
-    Swing,       // (copy of MPC) the swing limit is outside what it was trained on
+    Swing,       // (not a copy of LQR) the swing limit is outside what it was trained on
 };
 const char* describe(PolicyFit fit) noexcept;
 

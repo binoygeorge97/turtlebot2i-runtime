@@ -1,12 +1,13 @@
 #!/bin/bash
-# Simulated runs only: following a path with LQR, MPC or a neural network that
-# copies one of them ("line" and "arc" requests)
+# Simulated runs only: following a path with LQR, MPC, a neural network that
+# copies one of them, or one trained through a model of the robot ("line" and
+# "arc" requests)
 # through kobuki_drive against fake_kobuki and a fake obstacle watcher. No
 # robot, no camera. Needs only Python besides the build, so it runs on the
 # robot's computer too: it never opens the real port.
 #
 #   path_sim.sh           all scenarios
-#   path_sim.sh line      just the one named (line, curve, weights, mpc, lag, nn, stops, refusals)
+#   path_sim.sh line      just the one named (line, curve, weights, mpc, lag, nn, dpc, stops, refusals)
 #
 # B = the runtime's build folder (default: the robot's layout).
 # M = the folder with the trained networks (default: models/ of this repository).
@@ -199,6 +200,41 @@ nn() {
   end
 }
 
+dpc() {
+  title "dpc a: the same line (10 cm to the right, 2 m, keen weights): MPC, then the network trained through a model of the robot"
+  echo "  no controller was copied, so the pairs need not agree. Each should hold its swing limit and end on the line"
+  world "$FLOOR" "" "--budget-s 600 --policy-dir $M --log $W/dpc.csv"
+  grep "^network" $W/drive.out | sed 's/^/  /'
+  c lqr 0.02 20
+  for HOW in "mpc 40" "nn dpc 40" "mpc 15" "nn dpc 15" "mpc 8" "nn dpc 8"; do
+    c follow $HOW; c line 2.0 -0.10; python3 $HERE/path_log.py $W/dpc.csv
+  done
+  title "dpc b: what 'follow nn dpc' refuses: a swing limit it never saw, a lag (it takes none), other weights"
+  c follow nn dpc 3; c follow nn dpc 60; c follow nn dpc 15 0.26; c follow
+  c follow lqr; c lqr 0.05 20; c follow nn dpc 15; c follow; c lqr 0.02 20
+  end
+  title "dpc c: a robot whose turning answers a quarter of a second late: MPC as first driven, MPC told of the lag, and the dpc network, which is told nothing"
+  echo "  on the floor MPC's nose reached 15.5 and 8.3 with lag 0"
+  world "$FLOOR --floor-lag" "" "--budget-s 600 --lqr-y-tol 0.02 --policy-dir $M --log $W/dpc_lag.csv"
+  for HOW in "mpc 15 0" "mpc 15 0.26" "nn dpc 15" "mpc 8 0" "mpc 8 0.26" "nn dpc 8"; do
+    c follow $HOW; c line 2.0 -0.10; python3 $HERE/path_log.py $W/dpc_lag.csv
+  done
+  end
+  title "dpc d: the curve, on the robot that turns late"
+  echo "  should end about 1.22 m ahead, 0.51 m to the right, heading -45"
+  world "$FLOOR --floor-lag" "" "--budget-s 200 --lqr-y-tol 0.02 --policy-dir $M --log $W/dpc_curve.csv"
+  c follow nn dpc; c --no-wait line 0.3; c --no-wait arc 1.0 -45; c line 0.3; truth
+  python3 $HERE/path_log.py $W/dpc_curve.csv
+  end
+  title "dpc e: the stops are the same: the watcher loses the floor for 2 s, then a bumper"
+  world "$FLOOR --bump-at 20" "--block-at 8 --clear-at 10" "--budget-s 200 --lqr-y-tol 0.02 --policy-dir $M --log $W/dpc_stop.csv"
+  c follow nn dpc 15
+  c line 1.2 0.10; grep "path waiting\|path carries on" $W/drive.out | sed 's/^/  /'
+  c line 0.5; sleep 0.5; c clear; c status
+  echo "  rows by who steered and state: $(tail -n +2 $W/dpc_stop.csv | awk -F, '{n[$33 $32]++} END {for (k in n) printf "%s=%d ", k, n[k]}')"
+  end
+}
+
 refusals() {
   title "refusals a: what is not a path this robot follows"
   world "$FLOOR" "" "--budget-s 200"
@@ -212,8 +248,8 @@ refusals() {
 }
 
 case "$1" in
-  '') line; curve; weights; mpc; lag; nn; stops; refusals ;;
-  line|curve|weights|mpc|lag|nn|stops|refusals) "$1" ;;
+  '') line; curve; weights; mpc; lag; nn; dpc; stops; refusals ;;
+  line|curve|weights|mpc|lag|nn|dpc|stops|refusals) "$1" ;;
   *) sed -n '2,14p' "$0"; exit 2 ;;
 esac
 sleep 0.3

@@ -551,3 +551,177 @@ TEST(sim_floor_robot_follows_a_gentle_curve_by_either_network) {
         CHECK_EQ(r.policy_fallbacks, 0);
     }
 }
+
+// ---- A network trained through a model of the robot ("teacher dpc") ---------------------
+
+namespace {
+
+// By hand, with the twelfth input: share = a * input0 + b * input1 + c * input10
+// + d * input11, as relu(z) - relu(-z).
+std::string by_hand_12(double a, double b, double c, double d, const char* teacher = "dpc") {
+    char rows[640];
+    std::snprintf(rows, sizeof rows,
+                  "layers 2\nlayer 12 2 relu\n%.9g %.9g %s %.9g %.9g\n%.9g %.9g %s %.9g %.9g\n0 0\n"
+                  "layer 2 1 linear\n1 -1\n0\nend\n",
+                  a, b, zeros(8).c_str(), c, d, -a, -b, zeros(8).c_str(), -c, -d);
+    return head(teacher) + rows;
+}
+
+}  // namespace
+
+TEST(policy_trained_through_a_model_may_take_how_fast_the_heading_error_changes) {
+    PathPolicy policy;
+    std::string why;
+    CHECK(policy.parse(by_hand_12(0.0, 0.0, 0.0, 0.5), &why));
+    CHECK(policy.training().teacher == PolicyTeacher::Dpc);
+    CHECK(policy.uses_turn_rate());
+    CHECK_EQ(policy.parameters(), 12 * 2 + 2 + 2 + 1);
+    // The twelfth input: the rate over 0.1 rad/s, clipped at twice the turn
+    // rate there is.
+    CHECK_NEAR(policy.turn_rate_input(0.05), 0.5, 1e-6);
+    CHECK_NEAR(policy.turn_rate_input(-0.05), -0.5, 1e-6);
+    CHECK_NEAR(policy.turn_rate_input(9.0), 2.0 * kTurnLimit / 0.1, 1e-6);
+    CHECK_NEAR(policy.turn_rate_input(-9.0), -2.0 * kTurnLimit / 0.1, 1e-6);
+    const PathPolicy::Input x{};
+    CHECK_NEAR(policy.evaluate(x, policy.turn_rate_input(0.05)), 0.25, 1e-6);
+    CHECK_NEAR(policy.evaluate(x), 0.0, 1e-6);
+
+    // With 11 inputs it is the same kind of network as the copies, and
+    // ignores the twelfth.
+    CHECK(policy.parse(by_hand(0.5, 0.25, "dpc")));
+    CHECK(policy.training().teacher == PolicyTeacher::Dpc);
+    CHECK(!policy.uses_turn_rate());
+    PathPolicy::Input y{};
+    y[0] = 2.0F;
+    CHECK_NEAR(policy.evaluate(y, 123.0F), -1.0, 1e-6);
+
+    // The copies were never shown a twelfth input: a file that says so is wrong.
+    const double before = policy.evaluate(y);
+    CHECK(!policy.parse(by_hand_12(0.0, 0.0, 0.0, 0.5, "mpc"), &why));
+    CHECK(!policy.parse(by_hand_12(0.0, 0.0, 0.0, 0.5, "lqr"), &why));
+    CHECK(!why.empty());
+    CHECK_EQ(policy.evaluate(y), before);
+    // And 13 is not a network of any kind.
+    CHECK(!policy.parse(head("dpc") + "layers 1\nlayer 13 1 linear\n" + zeros(14) + "\nend\n"));
+}
+
+TEST(path_network_trained_through_a_model_is_given_the_swing_limit_and_the_heading_errors_rate) {
+    // A network that answers with the swing limit it is given (as a share of
+    // 40 degrees) shows what the follower hands it.
+    PathPolicy policy;
+    CHECK(policy.parse(by_hand_12(0.0, 0.0, 1.0, 0.0)));
+    PathConfig config = with_network();
+    config.mpc.max_swing_deg = 10.0;
+    {
+        IdealRig rig(config);
+        CHECK(rig.path.set_policy(policy));
+        CHECK(rig.path.policy_fit() == PolicyFit::Ok);
+        CHECK(rig.path.add_line(1.0) == PathFollower::Add::Started);
+        rig.tick();
+        CHECK_NEAR(rig.out.w_rad_s, 0.25 * kTurnLimit, 1e-9);   // 10 of 40 degrees
+        // Like a copy of MPC, it steers only with a swing limit it was trained on.
+        rig.path.abort();
+        CHECK(rig.path.set_max_swing_deg(60.0));
+        CHECK(rig.path.policy_fit() == PolicyFit::Swing);
+        CHECK(rig.path.add_line(1.0) == PathFollower::Add::NoPolicy);
+    }
+    // A network that answers with the rate alone: share = 0.5 * rate / 0.1.
+    // Started while the robot is turning at a steady 0.04 rad/s on a straight
+    // path, it is handed 0.04 once three packets are behind it, and half of
+    // that as the share: 0.2, which is 0.2 * the turn limit as a turn rate.
+    // The follower's own turn rate is not fed back here; the robot is turned
+    // by hand.
+    CHECK(policy.parse(by_hand_12(0.0, 0.0, 0.0, 0.5)));
+    PathFollower path(with_network());
+    CHECK(path.set_policy(policy));
+    double heading = 0.0, distance = 0.0;
+    (void)path.update({.dt_s = kDt, .distance_m = distance, .heading_deg = heading});
+    CHECK(path.add_line(1.0) == PathFollower::Add::Started);
+    PathOutput out{};
+    for (int i = 0; i < 5; ++i) {
+        heading += 0.04 * kDt * kDegPerRad;
+        distance += kSpeed * kDt;
+        out = path.update({.dt_s = kDt, .distance_m = distance, .heading_deg = heading});
+    }
+    CHECK_NEAR(out.w_rad_s, 0.2 * kTurnLimit, 1e-6);
+    // On an arc the path's own turning is taken off: turning exactly as the
+    // arc does, the heading error is not changing and the network is handed 0.
+    PathFollower arc(with_network());
+    CHECK(arc.set_policy(policy));
+    heading = 0.0;
+    distance = 0.0;
+    (void)arc.update({.dt_s = kDt, .distance_m = distance, .heading_deg = heading});
+    CHECK(arc.add_arc(1.0, 45.0) == PathFollower::Add::Started);
+    for (int i = 0; i < 5; ++i) {
+        heading += kSpeed * 1.0 * kDt * kDegPerRad;
+        distance += kSpeed * kDt;
+        out = arc.update({.dt_s = kDt, .distance_m = distance, .heading_deg = heading});
+    }
+    CHECK_NEAR(out.w_rad_s, 0.0, 1e-6);
+}
+
+// ---- The networks trained through a model of the robot ----------------------------------
+//
+//   models/path_policy_dpc.txt                 the copies' eleven inputs
+//   models/dpc_turn_rate/path_policy_dpc.txt   those and the heading error's rate
+//
+// They copy nothing, so there is no teacher to agree with. What is checked is
+// what they are for: on the simulated floor robot, which is not a model either
+// was trained through, each reaches the line, keeps the swing limit it is
+// given, and is not far behind MPC.
+
+constexpr const char* kDpcFiles[] = {"path_policy_dpc.txt", "dpc_turn_rate/path_policy_dpc.txt"};
+
+TEST(trained_dpc_networks_load_and_fit_the_settings_they_were_trained_for) {
+    for (const char* file : kDpcFiles) {
+        const auto dpc = trained(file);
+        CHECK(dpc->training().teacher == PolicyTeacher::Dpc);
+        CHECK(dpc->uses_turn_rate() == (file == kDpcFiles[1]));
+        PathFollower path(keen(PathController::Network));
+        for (const double swing : {5.0, 8.0, 15.0, 40.0}) {
+            CHECK(path.policy_fit(*dpc, swing) == PolicyFit::Ok);
+        }
+        CHECK(path.policy_fit(*dpc, 3.0) == PolicyFit::Swing);
+        PathFollower usual{PathConfig{}};
+        CHECK(usual.policy_fit(*dpc, 15.0) == PolicyFit::Weights);
+    }
+}
+
+TEST(sim_floor_robot_is_steered_by_the_dpc_networks_within_the_swing_limit_and_about_as_well_as_by_mpc) {
+    for (const char* file : kDpcFiles)
+    for (const bool late : {false, true}) {
+        const auto policy = trained(file);
+        for (const double swing : {8.0, 15.0, 40.0}) {
+            // MPC is told of the lag where there is one; the network is told nothing.
+            const Pair p = same_line(PathController::Mpc, *policy, swing, late, late ? 0.26 : 0.0);
+            CHECK(p.teacher.end == PathEnd::Reached && p.network.end == PathEnd::Reached);
+            CHECK(p.network.policy_teacher == PolicyTeacher::Dpc);
+            CHECK_EQ(p.network.policy_fallbacks, 0);
+            if (swing < 20.0) CHECK(p.network.largest_swing_deg < swing + 0.5);
+            CHECK(p.network.largest_swing_deg < p.teacher.largest_swing_deg + 2.0);
+            CHECK(p.network_within_m < p.teacher_within_m * 1.10 + 0.01);
+            CHECK(std::abs(p.network.cross_track_m) < 0.003);
+            CHECK(std::abs(p.network.heading_error_deg) < 0.5);
+        }
+    }
+}
+
+TEST(sim_floor_robot_follows_a_gentle_curve_by_the_dpc_network) {
+    for (const bool late : {false, true}) {
+        const auto policy = trained("path_policy_dpc.txt");
+        const auto rig = std::make_unique<FloorRig>(keen(PathController::Network), late);
+        CHECK(rig->path.set_policy(*policy));
+        rig->rest(1.5);
+        CHECK(rig->path.add_line(0.3) == PathFollower::Add::Started);
+        CHECK(rig->path.add_arc(1.0, 45.0) == PathFollower::Add::Extended);
+        CHECK(rig->path.add_line(0.3) == PathFollower::Add::Extended);
+        const PathReport r = rig->run();
+        CHECK(r.end == PathEnd::Reached);
+        const double a = 45.0 * kRadPerDeg;
+        CHECK_NEAR(rig->robot.x_m(), 0.3 + std::sin(a) + 0.3 * std::cos(a), 0.03);
+        CHECK_NEAR(rig->robot.y_m(), 1.0 - std::cos(a) + 0.3 * std::sin(a), 0.03);
+        CHECK_NEAR(rig->robot.heading_deg(), 45.0, 1.5);
+        CHECK(r.largest_cross_track_m < 0.02);
+        CHECK_EQ(r.policy_fallbacks, 0);
+    }
+}

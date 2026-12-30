@@ -84,10 +84,16 @@ bool PathPolicy::in_range(double e_y_m, double e_th_rad, double curvature_here,
     return true;
 }
 
-double PathPolicy::evaluate(const Input& input) const noexcept {
+float PathPolicy::turn_rate_input(double e_th_rate_rad_s) const noexcept {
+    const double most = 2.0 * training_.turn_limit_rad_s;
+    return static_cast<float>(std::clamp(e_th_rate_rad_s, -most, most) / kTurnRateScaleRadS);
+}
+
+double PathPolicy::evaluate(const Input& input, float turn_rate) const noexcept {
     std::array<float, kMaxWidth> a{};
     std::array<float, kMaxWidth> b{};
     for (int i = 0; i < kInputs; ++i) a[i] = input[i];
+    a[kInputs] = turn_rate;   // read only by a first layer that takes 12
     for (int l = 0; l < layers_; ++l) {
         const Layer& layer = layer_[l];
         for (int o = 0; o < layer.outputs; ++o) {
@@ -131,7 +137,8 @@ bool PathPolicy::parse(std::string_view text, std::string* why) {
     const std::string_view teacher = in.next();
     if (teacher == "lqr") t.teacher = PolicyTeacher::Lqr;
     else if (teacher == "mpc") t.teacher = PolicyTeacher::Mpc;
-    else return fail("the teacher is lqr or mpc");
+    else if (teacher == "dpc") t.teacher = PolicyTeacher::Dpc;
+    else return fail("the teacher is lqr, mpc or dpc");
 
     const auto value = [&](std::string_view name, double& into) {
         return in.word(name) && in.number(into);
@@ -174,7 +181,12 @@ bool PathPolicy::parse(std::string_view text, std::string* why) {
         if (kind == "relu") layer.relu = true;
         else if (kind == "linear") layer.relu = false;
         else return fail("a layer is relu or linear");
-        if (layer.inputs != inputs) return fail("a layer's inputs are not the layer before's outputs");
+        // Only a network trained through a model of the robot may take the
+        // twelfth input: the copies were never shown it.
+        const bool twelve = l == 0 && t.teacher == PolicyTeacher::Dpc && layer.inputs == kInputs + 1;
+        if (layer.inputs != inputs && !twelve) {
+            return fail("a layer's inputs are not the layer before's outputs");
+        }
         if (layer.outputs < 1 || layer.outputs > kMaxWidth) {
             return fail("a layer wider than this program holds, or empty");
         }

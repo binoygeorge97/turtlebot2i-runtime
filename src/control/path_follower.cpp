@@ -164,7 +164,7 @@ PolicyFit PathFollower::policy_fit(const PathPolicy& policy, double swing) const
     if (t.horizon != mpc_.horizon() || !same(t.step_s, mpc_.config().step_s)) {
         return PolicyFit::Horizon;
     }
-    if (t.teacher == PolicyTeacher::Mpc) {
+    if (t.teacher != PolicyTeacher::Lqr) {
         if (!(swing >= t.min_swing_deg - 1.0e-9) || swing > t.max_swing_deg + 1.0e-9) {
             return PolicyFit::Swing;
         }
@@ -469,12 +469,16 @@ PathOutput PathFollower::update(const PathInput& input) noexcept {
     if (network) {
         // One pass through the network. It answers with a share of the turn
         // rate limit, and is trusted only inside what it was trained on.
-        const double swing = policy_.training().teacher == PolicyTeacher::Mpc
-                                 ? mpc_.config().max_swing_deg
-                                 : PathPolicy::kSwingScaleDeg;
-        if (policy_.in_range(e_y, e_th, s.curvature, curvature, steps)) {
+        // A copy of LQR was always shown the same swing limit; the others
+        // are given the one asked for. A network trained through a model of
+        // the robot may also take how fast the heading error is changing.
+        const double swing = policy_.training().teacher == PolicyTeacher::Lqr
+                                 ? PathPolicy::kSwingScaleDeg
+                                 : mpc_.config().max_swing_deg;
+        if (policy_.in_range(e_y, e_th, s.curvature, curvature, steps) && std::isfinite(e_th_rate)) {
             const double share = policy_.evaluate(
-                PathPolicy::make_input(e_y, e_th, s.curvature, curvature, steps, swing));
+                PathPolicy::make_input(e_y, e_th, s.curvature, curvature, steps, swing),
+                policy_.turn_rate_input(e_th_rate));
             if (std::isfinite(share)) {
                 ++policy_steps_;
                 limited_ = std::abs(share) >= 1.0;

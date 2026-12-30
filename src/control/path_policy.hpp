@@ -40,6 +40,24 @@
 // the speed and the turn rate limit they were trained with, which the file
 // records and PathFollower checks before it lets a network steer.
 //
+// A controller trained another way: "teacher dpc". The same network, but no
+// controller was copied. It was trained by driving a model of the robot that
+// was fitted to the robot's own logs, with the cost and the limits of MPC
+// charged on every drive and traced back to the weights (differentiable
+// predictive control; python/dpc, docs/dpc.md). It is given the swing limit
+// like a copy of MPC, and it may have a twelfth input:
+//
+//   11    how fast the heading error is changing  / 0.1 rad/s
+//         (the turn rate the follower measures from the gyro heading, less
+//         what the path's own curve needs; clipped to twice the turn rate
+//         there is)
+//
+// The model it was trained through turns late, and the heading error's rate
+// says how much turning is still on its way. In simulation the network does
+// as well without it (docs/dpc.md): models/path_policy_dpc.txt has the eleven
+// inputs, models/dpc_turn_rate/ the twelve. A file whose first layer takes
+// 12 numbers is such a network; only "teacher dpc" may be one.
+//
 // What it cannot do, and what is done about it:
 //   * It is only a copy. Where the teacher's answer is never broken (MPC's
 //     turn rate limit) the follower clips the network's, as it clips LQR's.
@@ -54,7 +72,7 @@
 // The file is text, written by python/train_path_policy.py:
 //
 //   tb_path_policy 1
-//   teacher mpc                    (or lqr)
+//   teacher mpc                    (or lqr, or dpc)
 //   speed_m_s 0.0375               what it was trained for ...
 //   turn_limit_rad_s 0.108696
 //   y_tolerance_m 0.02
@@ -67,6 +85,7 @@
 //   swing_deg 5 40
 //   layers 3
 //   layer 11 32 relu               inputs, outputs, relu or linear
+//                                  (the first layer of a dpc network may take 12)
 //   <32 rows of 11 weights>
 //   <1 row of 32 biases>
 //   layer 32 32 relu
@@ -87,7 +106,9 @@
 
 namespace tb::control {
 
-enum class PolicyTeacher : unsigned char { Lqr, Mpc };
+// Lqr, Mpc: the controller the network was trained to copy. Dpc: none was
+// copied; it was trained by driving a model of the robot.
+enum class PolicyTeacher : unsigned char { Lqr, Mpc, Dpc };
 
 // What the network was trained for and on. Everything here is written in the
 // policy file.
@@ -120,6 +141,7 @@ public:
     static constexpr double kHeadingScaleRad = 0.25;
     static constexpr double kCurvatureScaleM = 0.5;
     static constexpr double kSwingScaleDeg = 40.0;
+    static constexpr double kTurnRateScaleRadS = 0.1;   // of the twelfth input
 
     // The network's input from what the follower knows. `curvature` has
     // `steps` entries: the path's curvature where the robot will be during
@@ -135,6 +157,10 @@ public:
     bool loaded() const noexcept { return layers_ > 0; }
     const PolicyTraining& training() const noexcept { return training_; }
     int layers() const noexcept { return layers_; }
+    // Whether it takes the twelfth input (see the top of this file), and
+    // that input from how fast the heading error is changing.
+    bool uses_turn_rate() const noexcept { return layers_ > 0 && layer_[0].inputs > kInputs; }
+    float turn_rate_input(double e_th_rate_rad_s) const noexcept;
     int width(int layer) const noexcept;   // outputs of that layer
     int parameters() const noexcept;       // weights and biases in all
 
@@ -144,8 +170,9 @@ public:
                   int steps) const noexcept;
 
     // The turn rate as a share of the turn rate limit. Not clipped: the
-    // caller clips, and checks that it is a number.
-    double evaluate(const Input& input) const noexcept;
+    // caller clips, and checks that it is a number. `turn_rate` is the
+    // twelfth input, from turn_rate_input(); a network without one ignores it.
+    double evaluate(const Input& input, float turn_rate = 0.0F) const noexcept;
 
 private:
     struct Layer {
