@@ -984,6 +984,11 @@ int main(int argc, char** argv) {
     // another program already publishes there, driving carries on without it.
     telemetry::BasePublisher telemetry;
     if (!telemetry.open()) std::printf("note: not publishing telemetry (shared memory /tb_base is not available)\n");
+    if (telemetry::is_pseudo_terminal(port_path.c_str())) {
+        telemetry.set_simulated(true);   // a pretend base: the viewer then says "simulation"
+        std::printf("note: %s is a pseudo terminal, so this is a simulated base; telemetry is marked as simulated\n",
+                    port_path.c_str());
+    }
 
     std::printf("listening to the base for %.1f s...\n",
                 static_cast<double>(kListenNs) / core::kNsPerSec);

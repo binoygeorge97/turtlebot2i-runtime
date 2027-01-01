@@ -2,6 +2,7 @@
 // encoder and the viewer's web server.
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -9,6 +10,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -337,6 +339,61 @@ TEST(base_sample_carries_the_drive_status) {
 }
 
 // ---- JPEG -------------------------------------------------------------------------
+
+TEST(pseudo_terminal_is_recognised_as_a_pretend_base) {
+    // What fake_kobuki hands the drive program: a pseudo terminal.
+    const int master = ::posix_openpt(O_RDWR | O_NOCTTY);
+    CHECK(master >= 0);
+    CHECK(::grantpt(master) == 0 && ::unlockpt(master) == 0);
+    const char* pts = ::ptsname(master);
+    CHECK(pts != nullptr);
+    CHECK(is_pseudo_terminal(pts));
+    // Also through a link to it, which is how a fixed name would be set up.
+    const std::string link = "/tmp/tb_test_pts_link_" + std::to_string(::getpid());
+    ::unlink(link.c_str());
+    CHECK(::symlink(pts, link.c_str()) == 0);
+    CHECK(is_pseudo_terminal(link.c_str()));
+    ::unlink(link.c_str());
+    ::close(master);
+
+    // The real robot's port, and things that are not ports at all.
+    CHECK(!is_pseudo_terminal("/dev/ttyUSB0"));
+    CHECK(!is_pseudo_terminal("/dev/kobuki"));
+    CHECK(!is_pseudo_terminal("/dev/null"));
+    CHECK(!is_pseudo_terminal(""));
+    CHECK(!is_pseudo_terminal(nullptr));
+}
+
+TEST(base_publisher_marks_a_pretend_base) {
+    const std::string prefix = "tbtest_sim_" + std::to_string(::getpid());
+    const std::string base_name = TopicName(prefix.c_str(), "base").c_str();
+    const std::string log_name = TopicName(prefix.c_str(), "base_log").c_str();
+    ::shm_unlink(base_name.c_str());
+    ::shm_unlink(log_name.c_str());
+    {
+        BasePublisher publisher;
+        CHECK(publisher.open(prefix.c_str()));
+        ShmReader<BaseSample> reader;
+        CHECK(reader.open(base_name.c_str()));
+        control::BaseState state;
+        control::DriveStatus status;
+        BaseSample sample;
+
+        publisher.publish(state, status);          // the real robot unless told otherwise
+        CHECK(reader.load(sample));
+        CHECK(sample.simulated == 0);
+
+        publisher.set_simulated(true);
+        publisher.publish(state, status);
+        CHECK(reader.load(sample));
+        CHECK(sample.simulated == 1);
+        publisher.publish(state);                  // and without a drive status too
+        CHECK(reader.load(sample));
+        CHECK(sample.simulated == 1);
+    }
+    ::shm_unlink(base_name.c_str());
+    ::shm_unlink(log_name.c_str());
+}
 
 TEST(jpeg_has_the_right_shape) {
     // Whether the picture decodes correctly was checked against a real

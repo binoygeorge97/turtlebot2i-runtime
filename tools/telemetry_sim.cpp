@@ -235,6 +235,7 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, on_stop);
 
     telemetry::BasePublisher base;
+    base.set_simulated(true);
     telemetry::CameraPublisher camera;
     if (!base.open(prefix.c_str()) || !camera.open(prefix.c_str())) {
         std::fprintf(stderr, "could not take the /%s_* shared-memory topics. Is the real drive program,\n"

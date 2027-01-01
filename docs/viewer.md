@@ -88,6 +88,27 @@ Options:
   left, locked), bumper / cliff / wheel drop sensors, latched stops, what the
   obstacle watcher says ahead and to each side, and how old the data is. The model turns translucent when the data stops arriving.
 
+## Simulation or the real robot
+
+The simulation scripts run the real drive program against a pretend base
+(`fake_kobuki`), and that drive program publishes to the same shared memory
+as it does on the robot. Run one on the NUC and the viewer shows the pretend
+robot. So that nobody takes it for the real one:
+
+- The drive program marks what it publishes as simulated when its `--port`
+  is a pseudo terminal (`/dev/pts/...`), which is what a pretend base gives
+  it. `telemetry_sim` always marks its data.
+- The viewer then shows a purple "Simulation, not the real robot" badge in
+  place of "Live", a banner across the top of the 3D view, and "(simulated)"
+  beside the battery voltage (a pretend Kobuki always reports 16.0 V). The
+  camera panel says "This simulation has no camera" when there is none.
+- When the data changes from simulated to real or back, the bridge throws
+  away the map and path and starts them again, because the two do not share
+  a floor.
+
+A drive program built before this change does not set the mark, so its
+simulations still look real. Rebuild it together with the bridge.
+
 ## How the data gets there
 
 1. **Shared memory, not messages** (`src/telemetry/shm_topic.hpp`). The
