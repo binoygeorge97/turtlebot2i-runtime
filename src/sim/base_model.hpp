@@ -10,6 +10,17 @@
 //     shortfall shrinks slowly while the wheel keeps running (about 10% per
 //     second). Below the shortfall the wheel does not turn at all.
 //   * Speed changes take roughly 0.1-0.2 s.
+//   * Turning answers later than that. Fitted to six floor runs
+//     (2026-12-26/27), the turn rate the wheels give follows the turn rate
+//     the drive program asked for like a 0.18 s lag after 0.08 s in which
+//     nothing happens: about a quarter of a second late in all, with the
+//     drive program's own wheel corrections in the loop. floor_turn_lag()
+//     below sets response_s and command_delay_s so that the same fit on this
+//     model, driven by the same program, also comes out a quarter of a second
+//     late, and so that MPC without knowledge of the lag overshoots its swing
+//     limit here as it did on the floor (15.3 and 8.4 degrees here, 15.5 and
+//     8.3 there). It is off by default, so older tests see the robot they
+//     were written for.
 //   * The raw gyro has a constant offset that the base does not remove, so
 //     the base's own heading drifts while standing still.
 //   * On the floor the two wheels are not twins. Driving "straight" by the
@@ -26,7 +37,9 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 #include "drivers/kobuki/protocol.hpp"
@@ -38,6 +51,7 @@ struct BaseModelConfig {
     double shortfall_m_s = 0.030;      // how much slower than commanded
     double shortfall_decay_per_s = 0.11;
     double response_s = 0.08;          // time constant of a speed change
+    double command_delay_s = 0.0;      // a command starts to act this long after it arrives
     bool has_gyro = true;              // send the raw gyro block
     double gyro_bias_deg_s = -0.27;
     double gyro_noise_deg_s = 0.15;    // peak, uniform
@@ -47,6 +61,14 @@ struct BaseModelConfig {
     double right_ground_scale = 1.0;        // ground covered per encoder tick, right wheel
     double turn_scrub = 0.0;                // share of a turn the tyres lose (0.1 = 10%)
 };
+
+// The turning lag measured on the floor: see the note at the top. These are
+// not the fitted 0.18 s and 0.08 s themselves, because the drive program's
+// wheel corrections add their own delay on top of the model's.
+inline void floor_turn_lag(BaseModelConfig& c) noexcept {
+    c.response_s = 0.26;
+    c.command_delay_s = 0.04;
+}
 
 class WheelModel {
 public:
@@ -112,9 +134,16 @@ public:
 
     // Advance the robot by dt seconds.
     void step(double dt) noexcept {
+        // The command acted on is the one that arrived command_delay_s ago.
+        pending_[newest_] = command_;
+        const auto wait = static_cast<std::size_t>(
+            std::clamp(std::lround(config_.command_delay_s / dt), 0L,
+                       static_cast<long>(kPending - 1)));
+        const kobuki::BaseControl acting = pending_[(newest_ + kPending - wait) % kPending];
+        newest_ = (newest_ + 1) % kPending;
         double left_cmd = 0.0;
         double right_cmd = 0.0;
-        wheel_commands(command_, left_cmd, right_cmd);
+        wheel_commands(acting, left_cmd, right_cmd);
         const double left =
             left_.step(left_cmd, dt, config_, jam_left_, config_.left_shortfall_extra_m_s);
         const double right = right_.step(right_cmd, dt, config_, false);
@@ -193,8 +222,12 @@ private:
         return static_cast<double>(rng_ >> 8) / 8388608.0 - 1.0;
     }
 
+    static constexpr std::size_t kPending = 64;
+
     BaseModelConfig config_;
     kobuki::BaseControl command_{};
+    std::array<kobuki::BaseControl, kPending> pending_{};  // the last commands, a ring
+    std::size_t newest_ = 0;
     WheelModel left_;
     WheelModel right_;
     bool jam_left_ = false;

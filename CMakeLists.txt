@@ -59,6 +59,7 @@ add_library(tb_control
   src/control/motion_executor.cpp
   src/control/manual_drive.cpp
   src/control/path_follower.cpp
+  src/control/path_mpc.cpp
   src/control/base_controller.cpp)
 target_link_libraries(tb_control PUBLIC tb_kobuki)
 
@@ -148,6 +149,7 @@ add_executable(unit_tests
   tests/test_motion.cpp
   tests/test_manual.cpp
   tests/test_path.cpp
+  tests/test_mpc.cpp
   tests/test_teleop.cpp
   tests/test_clearance.cpp
   tests/test_telemetry.cpp
