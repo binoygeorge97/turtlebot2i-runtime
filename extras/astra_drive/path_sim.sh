@@ -1,16 +1,19 @@
 #!/bin/bash
-# Simulated runs only: following a path with LQR or MPC ("line" and "arc" requests)
+# Simulated runs only: following a path with LQR, MPC or a neural network that
+# copies one of them ("line" and "arc" requests)
 # through kobuki_drive against fake_kobuki and a fake obstacle watcher. No
 # robot, no camera. Needs only Python besides the build, so it runs on the
 # robot's computer too: it never opens the real port.
 #
 #   path_sim.sh           all scenarios
-#   path_sim.sh line      just the one named (line, curve, weights, mpc, lag, stops, refusals)
+#   path_sim.sh line      just the one named (line, curve, weights, mpc, lag, nn, stops, refusals)
 #
 # B = the runtime's build folder (default: the robot's layout).
+# M = the folder with the trained networks (default: models/ of this repository).
 # KEEP=1 keeps the working folder with the logs and prints where it is.
 B=${B:-~/turtlebot2i-runtime-wip/build}
 HERE=$(cd "$(dirname "$0")" && pwd)
+M=${M:-$HERE/../../models}
 W=$(mktemp -d /tmp/path_sim.XXXXXX)
 CP=47994   # watcher port
 DP=47993   # command port
@@ -155,6 +158,47 @@ lag() {
   end
 }
 
+nn() {
+  title "nn a: the same line (10 cm to the right, 2 m, keen weights), each controller and then the network that copies it"
+  echo "  each pair should agree: swing within half a degree, within 1 cm after the same distance to a centimetre"
+  world "$FLOOR" "" "--budget-s 600 --policy-dir $M --log $W/nn.csv"
+  grep "^network" $W/drive.out | sed 's/^/  /'
+  c lqr 0.02 20
+  for HOW in "lqr" "nn lqr" "mpc 40" "nn mpc 40" "mpc 15" "nn mpc 15" "mpc 8" "nn mpc 8"; do
+    c follow $HOW; c line 2.0 -0.10; python3 $HERE/path_log.py $W/nn.csv
+  done
+  title "nn b: what 'follow nn' refuses: a controller there is no copy of, a swing limit the copy never saw, other weights"
+  c follow nn; c follow nn pid; c follow nn lqr 15; c follow nn mpc 3; c follow nn mpc 60; c follow nn mpc 15 0.9; c follow
+  c follow lqr; c lqr 0.05 20; c follow nn lqr; c follow nn mpc 15; c follow
+  echo "  and weights changed after a network was chosen: the path is refused, not driven by a network that does not fit"
+  c lqr 0.02 20; c follow nn mpc 15; c lqr 0.05 20; c follow; c line 0.5; c lqr 0.02 20
+  ( sleep 1; echo "> (while following) follow nn lqr"; $B/kobuki_drive_cmd --port $DP follow nn lqr | sed 's/^/  /' ) &
+  c line 0.2; wait $!
+  end
+  title "nn c: no --policy-dir: 'follow nn' is refused and nothing changes"
+  world "$FLOOR" "" "--budget-s 200"; c follow nn lqr; c follow nn mpc 15; c follow; end
+  title "nn d: the curve, steered by the copy of MPC"
+  echo "  should end about 1.22 m ahead, 0.51 m to the right, heading -45"
+  world "$FLOOR" "" "--budget-s 200 --lqr-y-tol 0.02 --policy-dir $M --log $W/nn_curve.csv"
+  c follow nn mpc; c --no-wait line 0.3; c --no-wait arc 1.0 -45; c line 0.3; truth
+  python3 $HERE/path_log.py $W/nn_curve.csv
+  end
+  title "nn e: the stops are the same with a network: the watcher loses the floor for 2 s, then a bumper"
+  world "$FLOOR --bump-at 20" "--block-at 8 --clear-at 10" "--budget-s 200 --lqr-y-tol 0.02 --policy-dir $M --log $W/nn_stop.csv"
+  c follow nn mpc 15
+  c line 1.2 0.10; grep "path waiting\|path carries on" $W/drive.out | sed 's/^/  /'
+  c line 0.5; sleep 0.5; c clear; c status
+  echo "  rows by who steered and state: $(tail -n +2 $W/nn_stop.csv | awk -F, '{n[$33 $32]++} END {for (k in n) printf "%s=%d ", k, n[k]}')"
+  end
+  title "nn f: a robot whose turning answers a quarter of a second late: the copy of MPC told of the lag, like MPC"
+  echo "  both should hold the swing at 15.0 and then 8.0"
+  world "$FLOOR --floor-lag" "" "--budget-s 400 --lqr-y-tol 0.02 --policy-dir $M --log $W/nn_lag.csv"
+  for HOW in "mpc 15 0.26" "nn mpc 15 0.26" "mpc 8 0.26" "nn mpc 8 0.26"; do
+    c follow $HOW; c line 2.0 -0.10; python3 $HERE/path_log.py $W/nn_lag.csv
+  done
+  end
+}
+
 refusals() {
   title "refusals a: what is not a path this robot follows"
   world "$FLOOR" "" "--budget-s 200"
@@ -168,9 +212,9 @@ refusals() {
 }
 
 case "$1" in
-  '') line; curve; weights; mpc; lag; stops; refusals ;;
-  line|curve|weights|mpc|lag|stops|refusals) "$1" ;;
-  *) sed -n '2,12p' "$0"; exit 2 ;;
+  '') line; curve; weights; mpc; lag; nn; stops; refusals ;;
+  line|curve|weights|mpc|lag|nn|stops|refusals) "$1" ;;
+  *) sed -n '2,14p' "$0"; exit 2 ;;
 esac
 sleep 0.3
 echo; echo "leftover processes: $(ps -eo stat=,args= | grep -E 'kobuki_drive|fake_kobuki|fake_watcher' | grep -vcE '^Z|grep')"

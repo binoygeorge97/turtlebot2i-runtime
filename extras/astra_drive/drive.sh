@@ -29,6 +29,11 @@
 #                             what the floor runs measured; 0, the plan as first driven,
 #                             unless said). Same weights as lqr. Alone, it says which it
 #                             is now. Moves nothing
+#   drive.sh follow nn lqr | follow nn mpc [SWING_DEG [LAG_MS]]   a neural network
+#                             trained to answer like that controller steers instead.
+#                             It was trained for "lqr 20 20", and the copy of mpc for
+#                             a swing of 5..40 degrees: anything else is refused, and
+#                             says so. Same stops, same limits. Moves nothing
 #   drive.sh left DEG         turn left, at most 30 degrees
 #   drive.sh right DEG        turn right, at most 30 degrees
 #   drive.sh stop             end the current move now
@@ -103,7 +108,7 @@ case "$1" in
       rm -f $D/drive.csv
       setsid nohup $B/kobuki_drive --port /dev/ttyUSB0 $PLACE --clear-port $PORT --cmd-port $CMD_PORT \
           --stop-file $STOP --armed-file $ARMED --budget-s $BUDGET_S --speed 0.05 \
-          --follow ${FOLLOW:-lqr} --log $D/drive.csv > $D/drive.log 2>&1 < /dev/null &
+          --follow ${FOLLOW:-lqr} --policy-dir ${POLICY_DIR:-$B/../models} --log $D/drive.csv > $D/drive.log 2>&1 < /dev/null &
       sleep 2.5   # half a second of listening, then time at rest to measure the gyro
     fi
     cat $D/drive.log
@@ -164,7 +169,16 @@ case "$1" in
         case "$3$4" in *[!0-9]*) echo "give whole numbers: follow mpc [SWING_DEG [LAG_MS]]"; exit 2;; esac
         if [ -n "$4" ]; then ask follow mpc "$3" "$(echo "scale=3; $4/1000" | bc)"
         else ask follow mpc $3; fi ;;
-      *) echo "follow lqr | follow mpc [SWING_DEG [LAG_MS]]"; exit 2 ;;
+      nn)
+        case "$3" in
+          lqr) [ -z "$4" ] || { echo "follow nn lqr takes nothing more"; exit 2; }; ask follow nn lqr ;;
+          mpc)
+            case "$4$5" in *[!0-9]*) echo "give whole numbers: follow nn mpc [SWING_DEG [LAG_MS]]"; exit 2;; esac
+            if [ -n "$5" ]; then ask follow nn mpc "$4" "$(echo "scale=3; $5/1000" | bc)"
+            else ask follow nn mpc $4; fi ;;
+          *) echo "follow nn lqr | follow nn mpc [SWING_DEG [LAG_MS]]"; exit 2 ;;
+        esac ;;
+      *) echo "follow lqr | follow mpc [SWING_DEG [LAG_MS]] | follow nn lqr | follow nn mpc [SWING_DEG [LAG_MS]]"; exit 2 ;;
     esac
     ;;
   fwd|go|left|right)
@@ -185,5 +199,5 @@ case "$1" in
     [ "$1" = fwd ] && watcher_pid >/dev/null && tail -1 $D/guard.log
     exit $RC
     ;;
-  *) sed -n '2,35p' "$0"; exit 2;;
+  *) sed -n '2,40p' "$0"; exit 2;;
 esac

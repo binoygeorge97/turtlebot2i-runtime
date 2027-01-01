@@ -124,6 +124,54 @@ bool PathFollower::set_max_swing_deg(double degrees) noexcept {
     return mpc_.set_max_swing_deg(degrees);
 }
 
+bool PathFollower::set_policy(const PathPolicy& policy) noexcept {
+    if (phase_ != Phase::Idle || !policy.loaded()) return false;
+    policy_ = policy;
+    return true;
+}
+
+const char* describe(PolicyFit fit) noexcept {
+    switch (fit) {
+        case PolicyFit::Ok: return "fits";
+        case PolicyFit::None: return "no network is loaded";
+        case PolicyFit::Speed: return "the network was trained for another speed";
+        case PolicyFit::TurnLimit: return "the network was trained for another turn rate limit";
+        case PolicyFit::Weights: return "the network was trained with other weights";
+        case PolicyFit::Horizon: return "the network was trained on another look-ahead than MPC plans with here";
+        case PolicyFit::Swing: return "the swing limit is outside what the network was trained on";
+    }
+    return "?";
+}
+
+PolicyFit PathFollower::policy_fit() const noexcept {
+    return policy_fit(policy_, mpc_.config().max_swing_deg);
+}
+
+PolicyFit PathFollower::policy_fit(const PathPolicy& policy, double swing) const noexcept {
+    if (!policy.loaded()) return PolicyFit::None;
+    const PolicyTraining& t = policy.training();
+    // The file holds six or more digits of each; anything nearer than a part
+    // in a thousand is the same setting.
+    const auto same = [](double a, double b) { return std::abs(a - b) <= 1.0e-3 * std::abs(b); };
+    if (!same(t.speed_m_s, speed_)) return PolicyFit::Speed;
+    if (!same(t.turn_limit_rad_s, w_limit_)) return PolicyFit::TurnLimit;
+    if (!same(t.y_tolerance_m, config_.y_tolerance_m) ||
+        !same(t.heading_tolerance_deg, config_.heading_tolerance_deg)) {
+        return PolicyFit::Weights;
+    }
+    // The network is given the path's bends over MPC's look-ahead, whichever
+    // teacher it had.
+    if (t.horizon != mpc_.horizon() || !same(t.step_s, mpc_.config().step_s)) {
+        return PolicyFit::Horizon;
+    }
+    if (t.teacher == PolicyTeacher::Mpc) {
+        if (!(swing >= t.min_swing_deg - 1.0e-9) || swing > t.max_swing_deg + 1.0e-9) {
+            return PolicyFit::Swing;
+        }
+    }
+    return PolicyFit::Ok;
+}
+
 bool PathFollower::set_turn_lag_s(double seconds) noexcept {
     if (phase_ != Phase::Idle) return false;
     if (!std::isfinite(seconds) || seconds < 0.0 || seconds > kMaxTurnLagS) return false;
@@ -162,6 +210,9 @@ PathFollower::Add PathFollower::add(double length, double curvature, double offs
     if (phase_ == Phase::Idle) {
         if (std::abs(offset) > config_.max_offset_m) return Add::BadAmount;
         if (length > config_.max_length_m) return Add::TooLong;
+        if (config_.controller == PathController::Network && policy_fit() != PolicyFit::Ok) {
+            return Add::NoPolicy;
+        }
         segments_[0] = {.x0 = 0.0, .y0 = offset, .th0 = 0.0, .length = length,
                         .curvature = curvature, .s0 = 0.0};
         count_ = 1;
@@ -183,6 +234,9 @@ PathFollower::Add PathFollower::add(double length, double curvature, double offs
         mpc_iterations_ = 0;
         mpc_fell_back_ = false;
         mpc_plans_ = mpc_fallbacks_ = mpc_most_iterations_ = 0;
+        policy_fell_back_ = false;
+        policy_steps_ = policy_fallbacks_ = 0;
+        steering_.valid = false;
         elapsed_ = 0.0;
         rest_time_ = settle_time_ = 0.0;
         forced_end_.reset();
@@ -306,6 +360,9 @@ void PathFollower::finish(PathEnd end) noexcept {
     r.mpc_plans = mpc_plans_;
     r.mpc_fallbacks = mpc_fallbacks_;
     r.mpc_most_iterations = mpc_most_iterations_;
+    r.policy_teacher = policy_.training().teacher;
+    r.policy_steps = policy_steps_;
+    r.policy_fallbacks = policy_fallbacks_;
     report_ = r;
     phase_ = Phase::Idle;
     forced_end_.reset();
@@ -383,23 +440,52 @@ PathOutput PathFollower::update(const PathInput& input) noexcept {
 
     mpc_iterations_ = 0;
     mpc_fell_back_ = false;
-    if (config_.controller == PathController::Mpc) {
-        // Plan the next seconds. The path's curvature is taken where the
-        // robot will be in the middle of each planned step.
-        //
-        // With a turning lag the plan starts from where the robot will be
-        // once the turning already under way has played out (see "The turning
-        // lag" in the header). lag = 0 leaves every number here as it was.
-        const double lag = config_.turn_lag_s;
-        const double e_th_rate = turn_rate_ - speed_ * segments_[current_].curvature;
-        const double e_y = e_y_ + lag * speed_ * e_th_;
-        const double e_th = e_th_ + lag * e_th_rate;
-        std::array<double, PathMpc::kMaxHorizon> curvature;
-        const int steps = mpc_.horizon();
-        const double stride = speed_ * mpc_.config().step_s;
-        for (int k = 0; k < steps; ++k) curvature[k] = curvature_at(along_ + (k + 0.5) * stride);
-        const MpcResult plan =
-            mpc_.solve(e_y, e_th, speed_, w_limit_, weights_, curvature.data());
+    policy_fell_back_ = false;
+    const Segment& s = segments_[current_];
+
+    // What the controller is given. MPC, and a network that copies MPC, get
+    // the errors the robot will have once the turning already under way has
+    // played out (see "The turning lag" in the header). lag = 0 leaves every
+    // number here as it was, and LQR and its copies never use it.
+    const bool network = config_.controller == PathController::Network;
+    const bool plans = config_.controller == PathController::Mpc ||
+                       (network && policy_.training().teacher == PolicyTeacher::Mpc);
+    const double lag = plans ? config_.turn_lag_s : 0.0;
+    const double e_th_rate = turn_rate_ - speed_ * s.curvature;
+    const double e_y = e_y_ + lag * speed_ * e_th_;
+    const double e_th = e_th_ + lag * e_th_rate;
+    // The path's curvature where the robot will be in the middle of each of
+    // the steps MPC plans.
+    const int steps = mpc_.horizon();
+    const double stride = speed_ * mpc_.config().step_s;
+    steering_.valid = true;
+    steering_.e_y_m = e_y;
+    steering_.e_th_rad = e_th;
+    steering_.curvature_here = s.curvature;
+    steering_.steps = steps;
+    for (int k = 0; k < steps; ++k) steering_.curvature[k] = curvature_at(along_ + (k + 0.5) * stride);
+    const double* curvature = steering_.curvature.data();
+
+    if (network) {
+        // One pass through the network. It answers with a share of the turn
+        // rate limit, and is trusted only inside what it was trained on.
+        const double swing = policy_.training().teacher == PolicyTeacher::Mpc
+                                 ? mpc_.config().max_swing_deg
+                                 : PathPolicy::kSwingScaleDeg;
+        if (policy_.in_range(e_y, e_th, s.curvature, curvature, steps)) {
+            const double share = policy_.evaluate(
+                PathPolicy::make_input(e_y, e_th, s.curvature, curvature, steps, swing));
+            if (std::isfinite(share)) {
+                ++policy_steps_;
+                limited_ = std::abs(share) >= 1.0;
+                return {.v_m_s = speed_, .w_rad_s = std::clamp(share, -1.0, 1.0) * w_limit_};
+            }
+        }
+        // Outside what it has seen: this packet is steered by the LQR law below.
+        policy_fell_back_ = true;
+        ++policy_fallbacks_;
+    } else if (config_.controller == PathController::Mpc) {
+        const MpcResult plan = mpc_.solve(e_y, e_th, speed_, w_limit_, weights_, curvature);
         mpc_iterations_ = plan.iterations;
         mpc_most_iterations_ = std::max(mpc_most_iterations_, plan.iterations);
         if (plan.converged) {
@@ -412,7 +498,6 @@ PathOutput PathFollower::update(const PathInput& input) noexcept {
         ++mpc_fallbacks_;
     }
 
-    const Segment& s = segments_[current_];
     if (gain_for_ != current_) {
         gain_ = solve_path_lqr(speed_, s.curvature, config_.step_s, weights_);
         gain_for_ = current_;
@@ -420,11 +505,8 @@ PathOutput PathFollower::update(const PathInput& input) noexcept {
 
     // The LQR law, with the sideways error clipped so that the heading it
     // asks for far from the path is max_approach_deg, not more.
-    const double clip = gain_.k_y > 0.0
-                            ? config_.max_approach_deg * kRadPerDeg * gain_.k_th / gain_.k_y
-                            : 0.0;
-    const double e_y = std::clamp(e_y_, -clip, clip);
-    const double w = speed_ * s.curvature - gain_.k_y * e_y - gain_.k_th * e_th_;
+    const double w = path_lqr_turn_rate(gain_, e_y_, e_th_, speed_, s.curvature,
+                                        config_.max_approach_deg * kRadPerDeg);
     limited_ = std::abs(w) > w_limit_;
     return {.v_m_s = speed_, .w_rad_s = std::clamp(w, -w_limit_, w_limit_)};
 }
