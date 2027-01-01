@@ -48,7 +48,8 @@ src/
 │   ├── path_mpc.*           MPC: a plan over the next 6 s with the limits in
 │   │                        it, and the solver for it
 │   ├── path_policy.*        a small neural network that steers in LQR's or
-│   │                        MPC's place, trained to answer like them
+│   │                        MPC's place, trained to answer like them or
+│   │                        trained through a model of the robot (DPC)
 │   ├── clearance_message.hpp  what an obstacle watcher tells the drive program
 │   └── base_controller.*    one control tick: safety, limits, ramps, output
 │
@@ -98,6 +99,8 @@ tools/kobuki_drive.cpp     the long-running drive program (moves on request)
 tools/kobuki_drive_cmd.cpp sends it one request and prints the answer
 tools/path_policy_data.cpp asks LQR or MPC for their answers, to train a network on
 python/train_path_policy.py  trains that network (PyTorch); models/ holds the result
+python/dpc/                trains a network by driving the models of the robot instead
+                           of copying a controller (DPC, docs/dpc.md)
 tools/watcher_replay.cpp   runs the obstacle watcher's decision over recorded depth
 tools/kobuki_wheel_test.cpp  one timed wheel run, for first tests and measuring
 tools/kobuki_monitor.cpp   listen-only check of the base
@@ -697,6 +700,61 @@ extras/path_policy/plot_copy.py --seconds 30 --title "..." nn_run2_floor_lqr.csv
     "MPC:mpc_run4_open_keen_noswinglimit_line150_-10_drive.csv@3:nn_run3_floor_mpc40.csv@1" \
     "MPC, swing up to 8:mpc_run3_floor_keen_swing8_line200_-10_drive.csv@2:nn_run4_floor_mpc8.csv@1:8"
 ```
+
+## Following a path with a network trained through a model of the robot (DPC)
+
+The copies above can be no better than LQR and MPC, and MPC plans with a
+robot that does as it is told at once. The real one turns a quarter of a
+second late. The twin in [docs/twin.md](docs/twin.md) is a model fitted to
+the robot's own logs that knows this. A controller can be trained through
+it directly, with no controller to copy: drive the twin, charge every drive
+MPC's cost and limits, trace the charge back through every step to the
+network's weights, move them, repeat. That is differentiable predictive
+control (DPC). [docs/dpc.md](docs/dpc.md) has the method, the choices and
+all the numbers.
+
+```bash
+./build/kobuki_drive ... --policy-dir models   # reads path_policy_dpc.txt with the copies
+./build/kobuki_drive_cmd lqr 0.02 20           # the weights it was trained for
+./build/kobuki_drive_cmd follow nn dpc 15      # it steers the paths that follow, swing held to 15 degrees
+```
+
+- **The same network, with the same inputs, in the same place, under the
+  same checks** as the copies: 64 units a layer, clipped to the turn rate there is, refused for
+  other weights or a swing limit outside 5 to 40 degrees, LQR in its place
+  outside the range it was trained on, every stop unchanged.
+- **It is told no lag and takes none** (`follow nn dpc 15 0.26` is
+  refused). What to do about the robot turning late is part of what it
+  learned from the twin.
+- **Trained off the robot** by `python/dpc/train_dpc.py` (numpy and
+  PyTorch, about an hour on four cores).
+- **A second one is there to try**, `models/dpc_turn_rate/`, which is also
+  given how fast the heading error is changing (measured from the gyro
+  heading as MPC's lag option measures it). In simulation it is no better.
+  `--policy-dir models/dpc_turn_rate` drives with it.
+
+**It has not driven the robot yet.** What simulation says (all of it in
+[docs/dpc.md](docs/dpc.md), from `python/dpc/compare.py` and
+`extras/astra_drive/path_sim.sh dpc`), on the 2 m line started 10 cm to the
+side, on the twin's fitted lag:
+
+| Steered by | Swing limit 15: largest swing | within 1 cm after | Swing limit 8: largest swing | within 1 cm after |
+|---|---|---|---|---|
+| MPC | 15.5 | 40.4 cm | 8.5 | 67.1 cm |
+| MPC, told of the lag (0.26 s) | 15.0 | 40.9 cm | 8.0 | 67.5 cm |
+| the network trained through the twin | 14.8 | 42.0 cm | 8.0 | 69.7 cm |
+
+- **It keeps the swing limit on a robot that turns late without being told
+  the lag**, on the twins and on the drive program's simulated floor robot,
+  which is a model it was not trained through (14.7 and 7.8 degrees there).
+  A network trained without a twin goes 2 to 3 degrees past.
+- **It is a little more careful than MPC and so a little later**: 1 to 3 cm
+  further along before it is within 1 cm, and 0.5 to 3% more of MPC's cost.
+  Without a swing limit the two cost the same.
+- **A controller with a memory (a small GRU) is half as far behind MPC**,
+  in Python so far; the drive program cannot run it yet.
+- **One pass of the network takes microseconds**, as for the copies; MPC
+  plans for about a millisecond on the robot.
 
 ## The drive log as data
 

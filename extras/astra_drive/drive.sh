@@ -34,6 +34,10 @@
 #                             It was trained for "lqr 20 20", and the copy of mpc for
 #                             a swing of 5..40 degrees: anything else is refused, and
 #                             says so. Same stops, same limits. Moves nothing
+#   drive.sh follow nn dpc [SWING_DEG]   a neural network trained through a model of
+#                             the robot steers (docs/dpc.md). Trained for "lqr 20 20"
+#                             and a swing of 5..40 degrees. It takes no lag: allowing
+#                             for the lag is part of what it learned. Moves nothing
 #   drive.sh left DEG         turn left, at most 30 degrees
 #   drive.sh right DEG        turn right, at most 30 degrees
 #   drive.sh stop             end the current move now
@@ -176,9 +180,13 @@ case "$1" in
             case "$4$5" in *[!0-9]*) echo "give whole numbers: follow nn mpc [SWING_DEG [LAG_MS]]"; exit 2;; esac
             if [ -n "$5" ]; then ask follow nn mpc "$4" "$(echo "scale=3; $5/1000" | bc)"
             else ask follow nn mpc $4; fi ;;
-          *) echo "follow nn lqr | follow nn mpc [SWING_DEG [LAG_MS]]"; exit 2 ;;
+          dpc)
+            case "$4" in *[!0-9]*) echo "give a whole number: follow nn dpc [SWING_DEG]"; exit 2;; esac
+            [ -z "$5" ] || { echo "follow nn dpc takes a swing limit and nothing more"; exit 2; }
+            ask follow nn dpc $4 ;;
+          *) echo "follow nn lqr | follow nn mpc [SWING_DEG [LAG_MS]] | follow nn dpc [SWING_DEG]"; exit 2 ;;
         esac ;;
-      *) echo "follow lqr | follow mpc [SWING_DEG [LAG_MS]] | follow nn lqr | follow nn mpc [SWING_DEG [LAG_MS]]"; exit 2 ;;
+      *) echo "follow lqr | follow mpc [SWING_DEG [LAG_MS]] | follow nn lqr | follow nn mpc [SWING_DEG [LAG_MS]] | follow nn dpc [SWING_DEG]"; exit 2 ;;
     esac
     ;;
   fwd|go|left|right)

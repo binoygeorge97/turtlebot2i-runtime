@@ -37,6 +37,8 @@
 //   follow nn lqr | follow nn mpc [SWING_DEG [LAG_S]]   a neural network trained
 //                  to answer like that controller steers instead (needs
 //                  --policy-dir). See below
+//   follow nn dpc [SWING_DEG]   a neural network trained by driving a model of
+//                  the robot steers (needs --policy-dir). See below
 //   stop           end the current move now
 //   status         one line about everything
 //   clear          allow moves again after a safety stop (the operator's call)
@@ -97,12 +99,20 @@
 // controller gives, and takes only its place in working out the turn rate:
 // the wheel limits, every stop, the watcher and giving up when lost are the
 // same code as before. --policy-dir DIR names the folder with
-// path_policy_lqr.txt and path_policy_mpc.txt (models/ in the repository);
-// they are read once at the start, and without them "follow nn" is refused.
+// path_policy_lqr.txt, path_policy_mpc.txt and path_policy_dpc.txt (models/ in
+// the repository); they are read once at the start, and "follow nn" is
+// refused for one that is not there.
 // A network steers only with the speed, turn rate limit, weights and swing
 // limit it was trained for, and "follow nn" says so if they differ. A packet
 // where the robot is outside what the network was trained on is steered by
 // LQR, and the path's summary counts those (fallbacks=).
+//
+// "follow nn dpc" is a network that copies nothing: it was trained by
+// driving a model of the robot fitted to its own logs, priced with MPC's cost
+// and limits (python/dpc, docs/dpc.md). It is path_policy_dpc.txt in the same
+// folder, takes the same place under the same checks, and holds SWING_DEG
+// like "follow nn mpc". It takes no LAG_S: the model it was trained through
+// turns late, so the lag is part of what it learned.
 //
 // Limits that cannot be changed from the command line:
 //   speed     at most 0.10 m/s at the wheel, on the wire too  (kMaxSpeed)
@@ -564,36 +574,60 @@ int main(int argc, char** argv) {
     // for it is refused.
     const auto policy_lqr = std::make_unique<control::PathPolicy>();
     const auto policy_mpc = std::make_unique<control::PathPolicy>();
+    const auto policy_dpc = std::make_unique<control::PathPolicy>();
+    // The name a network goes by: in "follow nn NAME", in its file's name and
+    // after "nn-" in logs.
+    const auto teacher_name = [](control::PolicyTeacher teacher) -> const char* {
+        switch (teacher) {
+            case control::PolicyTeacher::Lqr: return "lqr";
+            case control::PolicyTeacher::Mpc: return "mpc";
+            case control::PolicyTeacher::Dpc: return "dpc";
+        }
+        return "?";
+    };
     if (!policy_dir.empty()) {
-        for (const bool mpc : {false, true}) {
-            control::PathPolicy& policy = mpc ? *policy_mpc : *policy_lqr;
-            const std::string file = policy_dir + (mpc ? "/path_policy_mpc.txt" : "/path_policy_lqr.txt");
+        for (const control::PolicyTeacher teacher :
+             {control::PolicyTeacher::Lqr, control::PolicyTeacher::Mpc, control::PolicyTeacher::Dpc}) {
+            const bool dpc = teacher == control::PolicyTeacher::Dpc;
+            control::PathPolicy& policy = dpc ? *policy_dpc
+                                          : teacher == control::PolicyTeacher::Mpc ? *policy_mpc
+                                                                                   : *policy_lqr;
+            const std::string file = policy_dir + "/path_policy_" + teacher_name(teacher) + ".txt";
             std::string why;
             if (!policy.load_file(file.c_str(), &why)) {
                 std::printf("network: %s not loaded: %s\n", file.c_str(), why.c_str());
-            } else if (policy.training().teacher != (mpc ? control::PolicyTeacher::Mpc
-                                                           : control::PolicyTeacher::Lqr)) {
-                std::printf("network: %s not used: it is a copy of the other controller\n", file.c_str());
+            } else if (policy.training().teacher != teacher) {
+                std::printf("network: %s not used: it is not the network its name says (%s)\n",
+                            file.c_str(), teacher_name(policy.training().teacher));
                 policy = control::PathPolicy{};
             } else {
                 const control::PolicyTraining& t = policy.training();
-                std::printf("network: copy of %s from %s, %d numbers, trained for y_tol=%.3f "
-                            "heading_tol=%.1f at %.4f m/s%s\n",
-                            mpc ? "mpc" : "lqr", file.c_str(), policy.parameters(), t.y_tolerance_m,
-                            t.heading_tolerance_deg, t.speed_m_s,
-                            mpc ? format(", swing %.0f to %.0f deg", t.min_swing_deg,
-                                         t.max_swing_deg).c_str() : "");
+                std::printf("network: %s%s from %s, %d numbers, trained for y_tol=%.3f "
+                            "heading_tol=%.1f at %.4f m/s%s%s\n",
+                            dpc ? "trained through a model of the robot (dpc)" : "copy of ",
+                            dpc ? "" : teacher_name(teacher), file.c_str(), policy.parameters(),
+                            t.y_tolerance_m, t.heading_tolerance_deg, t.speed_m_s,
+                            teacher != control::PolicyTeacher::Lqr
+                                ? format(", swing %.0f to %.0f deg", t.min_swing_deg,
+                                         t.max_swing_deg).c_str() : "",
+                            policy.uses_turn_rate() ? ", given the measured turn rate" : "");
             }
         }
     }
-    // What steers, in words: lqr, mpc, nn-lqr or nn-mpc.
-    const auto follower_name = [&path]() -> const char* {
+    // What steers, in words: lqr, mpc, nn-lqr, nn-mpc or nn-dpc.
+    const auto network_name = [](control::PolicyTeacher teacher) -> const char* {
+        switch (teacher) {
+            case control::PolicyTeacher::Lqr: return "nn-lqr";
+            case control::PolicyTeacher::Mpc: return "nn-mpc";
+            case control::PolicyTeacher::Dpc: return "nn-dpc";
+        }
+        return "?";
+    };
+    const auto follower_name = [&path, &network_name]() -> const char* {
         switch (path.controller()) {
             case control::PathController::Lqr: return "lqr";
             case control::PathController::Mpc: return "mpc";
-            case control::PathController::Network:
-                return path.policy().training().teacher == control::PolicyTeacher::Mpc ? "nn-mpc"
-                                                                                       : "nn-lqr";
+            case control::PathController::Network: return network_name(path.policy().training().teacher);
         }
         return "?";
     };
@@ -937,7 +971,7 @@ int main(int argc, char** argv) {
                       "by=%s largest_swing=%.1f step_us=%.0f/%d",
                       r.length_m, r.along_m, r.cross_track_m, r.heading_error_deg,
                       r.largest_cross_track_m, r.x_m, r.y_m, r.turned_deg, r.seconds, r.segments,
-                      mpc ? "mpc" : nn_mpc ? "nn-mpc" : network ? "nn-lqr" : "lqr",
+                      mpc ? "mpc" : network ? network_name(r.policy_teacher) : "lqr",
                       r.largest_swing_deg,
                       path_steps > 0 ? path_step_sum_us / path_steps : 0.0, path_step_max_us) +
                (network ? format(" network_steps=%d fallbacks=%d", r.policy_steps,
@@ -1018,6 +1052,9 @@ int main(int argc, char** argv) {
                                        ? format("a network that copies mpc (swing up to %.1f deg, "
                                                 "turning lag %.2f s)",
                                                 path.max_swing_deg(), path.turn_lag_s())
+                                   : path.policy().training().teacher == control::PolicyTeacher::Dpc
+                                       ? format("a network trained through a model of the robot, "
+                                                "dpc (swing up to %.1f deg)", path.max_swing_deg())
                                        : std::string("a network that copies lqr")).c_str()
                                 : "lqr");
                 return format("accepted %u", move_id);
@@ -1039,7 +1076,7 @@ int main(int argc, char** argv) {
                               control::describe(path.policy_fit()),
                               path.policy().training().y_tolerance_m,
                               path.policy().training().heading_tolerance_deg,
-                              path.policy().training().teacher == control::PolicyTeacher::Mpc
+                              path.policy().training().teacher != control::PolicyTeacher::Lqr
                                   ? format(" and a swing limit of %.0f to %.0f degrees",
                                            path.policy().training().min_swing_deg,
                                            path.policy().training().max_swing_deg).c_str()
@@ -1235,34 +1272,39 @@ int main(int argc, char** argv) {
                 const std::string name = which;
                 std::string said = "ok";
                 if (name == "nn") {
-                    // "follow nn lqr" or "follow nn mpc [SWING_DEG [LAG_S]]": the
-                    // network that copies that controller. Nothing is changed
-                    // unless all of it can be.
+                    // "follow nn lqr", "follow nn mpc [SWING_DEG [LAG_S]]" or
+                    // "follow nn dpc [SWING_DEG]": the network that copies that
+                    // controller, or the one trained through a model of the
+                    // robot. Nothing is changed unless all of it can be.
                     given = std::sscanf(text.c_str(), "%*s %*s %15s %lf %lf", copied, &swing, &lag);
                     const std::string teacher = copied;
                     const bool mpc = teacher == "mpc";
-                    const control::PathPolicy& policy = mpc ? *policy_mpc : *policy_lqr;
+                    const bool dpc = teacher == "dpc";
+                    const control::PathPolicy& policy = dpc ? *policy_dpc : mpc ? *policy_mpc : *policy_lqr;
                     const double new_swing = given >= 2 ? swing : path.max_swing_deg();
                     if (path.active()) {
                         said = "refused busy (the robot is following a path)";
-                    } else if ((!mpc && teacher != "lqr") || (given >= 2 && !mpc) ||
+                    } else if ((!mpc && !dpc && teacher != "lqr") || (given >= 2 && !mpc && !dpc) ||
                                (given >= 2 && (!(swing >= 1.0) || swing > 80.0)) ||
                                (given == 3 &&
-                                (!(lag >= 0.0) || lag > control::PathFollower::kMaxTurnLagS))) {
-                        said = "refused it is 'follow nn lqr' or 'follow nn mpc [SWING_DEG [LAG_S]]', the "
-                               "swing in [1, 80] degrees, the lag in [0, 0.6] s";
+                                (dpc || !(lag >= 0.0) || lag > control::PathFollower::kMaxTurnLagS))) {
+                        said = "refused it is 'follow nn lqr', 'follow nn mpc [SWING_DEG [LAG_S]]' or "
+                               "'follow nn dpc [SWING_DEG]', the swing in [1, 80] degrees, the lag in "
+                               "[0, 0.6] s";
                     } else if (!policy.loaded()) {
-                        said = format("refused no network that copies %s is loaded (kobuki_drive "
+                        said = format("refused no network %s is loaded (kobuki_drive "
                                       "--policy-dir DIR, with path_policy_%s.txt in DIR)",
-                                      teacher.c_str(), teacher.c_str());
+                                      dpc ? "trained through a model of the robot"
+                                          : ("that copies " + teacher).c_str(),
+                                      teacher.c_str());
                     } else if (const control::PolicyFit fit = path.policy_fit(policy, new_swing);
                                fit != control::PolicyFit::Ok) {
                         const control::PolicyTraining& t = policy.training();
                         said = format("refused %s: it was trained for 'lqr %.3f %.0f'%s, at %.4f m/s "
                                       "with a turn rate up to %.1f deg/s",
                                       control::describe(fit), t.y_tolerance_m, t.heading_tolerance_deg,
-                                      mpc ? format(" and a swing limit of %.0f to %.0f degrees",
-                                                   t.min_swing_deg, t.max_swing_deg).c_str() : "",
+                                      mpc || dpc ? format(" and a swing limit of %.0f to %.0f degrees",
+                                                          t.min_swing_deg, t.max_swing_deg).c_str() : "",
                                       t.speed_m_s, t.turn_limit_rad_s * kDegPerRad);
                     } else {
                         if (given >= 2) (void)path.set_max_swing_deg(swing);
@@ -1278,9 +1320,9 @@ int main(int argc, char** argv) {
                                (given >= 2 && (!(swing >= 1.0) || swing > 80.0)) ||
                                (given == 3 &&
                                 (!(lag >= 0.0) || lag > control::PathFollower::kMaxTurnLagS))) {
-                        said = "refused it is 'follow lqr', 'follow mpc [SWING_DEG [LAG_S]]', 'follow nn lqr' "
-                               "or 'follow nn mpc [SWING_DEG [LAG_S]]', the swing in [1, 80] degrees, "
-                               "the lag in [0, 0.6] s";
+                        said = "refused it is 'follow lqr', 'follow mpc [SWING_DEG [LAG_S]]', 'follow nn lqr', "
+                               "'follow nn mpc [SWING_DEG [LAG_S]]' or 'follow nn dpc [SWING_DEG]', the "
+                               "swing in [1, 80] degrees, the lag in [0, 0.6] s";
                     } else {
                         if (given >= 2) (void)path.set_max_swing_deg(swing);
                         if (given == 3) (void)path.set_turn_lag_s(lag);
@@ -1299,9 +1341,14 @@ int main(int argc, char** argv) {
                                         path.heading_tolerance_deg(),
                                         path.turn_rate_limit_rad_s() * kDegPerRad)
                            : path.controller() == control::PathController::Network
-                               ? format("ok follow=%s a network of %d numbers trained to answer like %s",
-                                        follower_name(), path.policy().parameters(),
-                                        follower_name() + 3) +
+                               ? (path.policy().training().teacher == control::PolicyTeacher::Dpc
+                                      ? format("ok follow=nn-dpc a network of %d numbers trained through "
+                                               "a model of the robot, swing=%.1f",
+                                               path.policy().parameters(), path.max_swing_deg())
+                                      : format("ok follow=%s a network of %d numbers trained to answer "
+                                               "like %s",
+                                               follower_name(), path.policy().parameters(),
+                                               follower_name() + 3)) +
                                      (path.policy().training().teacher == control::PolicyTeacher::Mpc
                                           ? format(", swing=%.1f lag=%.2f", path.max_swing_deg(),
                                                    path.turn_lag_s())
@@ -1363,7 +1410,7 @@ int main(int argc, char** argv) {
             } else {
                 commands.reply(from, "refused unknown command (fwd M, turn DEG, vel M_PER_S DEG_PER_S, "
                                      "line M [OFFSET_M], arc RADIUS_M DEG, lqr [Y_TOL_M HEADING_TOL_DEG], "
-                                     "follow [lqr | mpc [SWING_DEG [LAG_S]] | nn lqr | nn mpc [SWING_DEG [LAG_S]]], "
+                                     "follow [lqr | mpc [SWING_DEG [LAG_S]] | nn lqr | nn mpc [SWING_DEG [LAG_S]] | nn dpc [SWING_DEG]], "
                                      "stop, status, clear, quit)");
             }
         }
