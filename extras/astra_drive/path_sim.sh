@@ -1,0 +1,126 @@
+#!/bin/bash
+# Simulated runs only: following a path with LQR ("line" and "arc" requests)
+# through kobuki_drive against fake_kobuki and a fake obstacle watcher. No
+# robot, no camera. Needs only Python besides the build, so it runs on the
+# robot's computer too: it never opens the real port.
+#
+#   path_sim.sh           all scenarios
+#   path_sim.sh line      just the one named (line, curve, weights, stops, refusals)
+#
+# B = the runtime's build folder (default: the robot's layout).
+# KEEP=1 keeps the working folder with the logs and prints where it is.
+B=${B:-~/turtlebot2i-runtime-wip/build}
+HERE=$(cd "$(dirname "$0")" && pwd)
+W=$(mktemp -d /tmp/path_sim.XXXXXX)
+CP=47994   # watcher port
+DP=47993   # command port
+# The floor as measured: big shortfall, right wheel covers 2% more ground,
+# left wheel slower to start, a turn loses a tenth to scrub.
+FLOOR="--shortfall 0.046 --right-scale 1.02 --left-lag 0.004 --turn-scrub 0.10"
+
+world() {  # world "fake options" "watcher options (none = no watcher process)" "drive options"
+  rm -f $W/stop $W/armed; touch $W/armed
+  $B/fake_kobuki --quiet $1 > $W/fake.out 2>&1 & FP=$!
+  WP=
+  [ "$2" != none ] && { python3 $HERE/fake_watcher.py $CP $2 & WP=$!; }
+  sleep 0.4
+  PTS=$(grep -o '/dev/pts/[0-9]*' $W/fake.out)
+  $B/kobuki_drive --port $PTS --on-floor --clear-port $CP --cmd-port $DP \
+      --stop-file $W/stop --armed-file $W/armed $3 > $W/drive.out 2>&1 & DR=$!
+  sleep 2.2   # 0.5 s listening, then long enough at rest to measure the gyro
+}
+c() { echo "> $*"; $B/kobuki_drive_cmd --port $DP --timeout 120 "$@" | sed 's/^/  /'; }
+truth() { kill -USR1 $FP; sleep 0.1; echo "  $(grep '^truth' $W/fake.out | tail -1)"; }
+end() {
+  $B/kobuki_drive_cmd --port $DP quit > /dev/null; sleep 0.3
+  kill $DR 2>/dev/null; [ -n "$WP" ] && kill $WP 2>/dev/null
+  kill -INT $FP; wait 2>/dev/null
+  echo "  drive program: $(tail -1 $W/drive.out)"
+}
+title() { echo; echo "=== $* ==="; }
+
+line() {
+  title "line a: a line 10 cm to the left, 1.2 m long. Should end about 1.2 m ahead, 0.10 m left, heading 0"
+  world "$FLOOR" "" "--budget-s 200 --log $W/line.csv"
+  c line 1.2 0.10; truth
+  python3 $HERE/path_log.py $W/line.csv
+  title "line b: straight ahead for 1 m from there. Should add 1 m ahead and nothing sideways"
+  c line 1.0; truth
+  end
+}
+
+curve() {
+  title "curve: 30 cm straight, a 45 degree arc of 1 m radius to the left, 30 cm straight"
+  echo "  should end about 1.22 m ahead, 0.51 m to the left, heading +45"
+  world "$FLOOR" "" "--budget-s 200 --log $W/curve.csv"
+  c --no-wait line 0.3; c --no-wait arc 1.0 45; c line 0.3; truth
+  python3 $HERE/path_log.py $W/curve.csv
+  end
+}
+
+stops() {
+  title "stops a: something appears ahead while following and stays: stops at once, gives up after 10 s (does not lock)"
+  world "$FLOOR" "--block-at 8" "--budget-s 200"
+  ( sleep 7; truth; sleep 3; echo "  3 s later (the same place = it stopped at once):"; truth ) &
+  c line 1.2 0.10; wait $!; truth; c status; end
+  title "stops b: the watcher loses the floor for 2 s (the dark carpet): waits, then carries on to the end"
+  world "$FLOOR" "--block-at 8 --clear-at 10" "--budget-s 200 --log $W/wait.csv"
+  c line 1.2 0.10; truth; grep "path waiting\|path carries on" $W/drive.out | sed 's/^/  /'
+  python3 $HERE/path_log.py $W/wait.csv
+  end
+  title "stops b2: the watcher goes silent while following, for good"
+  world "$FLOOR" "--silent-at 8" "--budget-s 200"; c line 1.2; end
+  title "stops c: bumper while following latches; refused until cleared"
+  world "$FLOOR --bump-at 8" "" "--budget-s 200"; c line 1.2; c line 0.5; sleep 0.5; c clear; c line 0.3; end
+  title "stops d: 'stop' while following"
+  world "$FLOOR" "" "--budget-s 200"
+  ( sleep 4; echo "> stop"; $B/kobuki_drive_cmd --port $DP stop | sed 's/^/  /' ) &
+  c line 1.2 -0.10; wait $!; truth; end
+  title "stops e: the stop file appears while following; the armed marker goes with it"
+  world "$FLOOR" "" "--budget-s 200"; (sleep 4; touch $W/stop) & c line 1.2
+  echo "  armed marker: $([ -e $W/armed ] && echo present || echo gone)"; end
+  title "stops f: left wheel jams while following"
+  world "$FLOOR --jam-at 8" "" "--budget-s 200"; c line 1.2; end
+  title "stops g: the motion budget runs out while following"
+  world "$FLOOR" "" "--budget-s 5"; c line 1.2; end
+  title "stops h: kill -9 of the drive program while following; the guard stops the wheels"
+  world "$FLOOR" "" "--budget-s 200"
+  $B/kobuki_drive_cmd --port $DP --no-wait line 1.2 > /dev/null
+  sleep 3; kill -9 $DR 2>/dev/null; wait $DR 2>/dev/null
+  sleep 0.5; echo "  half a second after the kill:"; truth
+  sleep 1.5; echo "  two seconds after the kill (the same place = the wheels were stopped):"; truth
+  kill $WP; kill -INT $FP; wait 2>/dev/null
+}
+
+weights() {
+  title "weights: the same line (10 cm to the right, 1.5 m) with gentle, usual and keen weights"
+  world "$FLOOR" "" "--budget-s 300 --log $W/weights.csv"
+  c lqr; c lqr 0.001 20; c lqr 0.05
+  for SET in "0.10 20" "0.05 20" "0.02 20"; do
+    c lqr $SET; c line 1.5 -0.10; python3 $HERE/path_log.py $W/weights.csv
+  done
+  ( sleep 1; echo "> (while following) lqr 0.10 20"; $B/kobuki_drive_cmd --port $DP lqr 0.10 20 | sed 's/^/  /' ) &
+  c line 0.2; wait $!
+  end
+}
+
+refusals() {
+  title "refusals a: what is not a path this robot follows"
+  world "$FLOOR" "" "--budget-s 200"
+  c line 0; c line 3; c line 1 0.5; c arc 0.2 45; c arc 1.0 0; c arc 1.0; c line nan
+  title "refusals b: one way of driving at a time"
+  c --no-wait line 1.0; sleep 1; c fwd 0.10; c turn 10; c vel 0.05 0; c line 0.5 0.05; c line 2.0; c status; c stop
+  c --no-wait fwd 0.20; sleep 0.5; c line 0.5; sleep 6
+  end
+  title "refusals c: no watcher running: a path is refused"
+  world "$FLOOR" none ""; c line 0.5; end
+}
+
+case "$1" in
+  '') line; curve; weights; stops; refusals ;;
+  line|curve|weights|stops|refusals) "$1" ;;
+  *) sed -n '2,12p' "$0"; exit 2 ;;
+esac
+sleep 0.3
+echo; echo "leftover processes: $(ps -eo stat=,args= | grep -E 'kobuki_drive|fake_kobuki|fake_watcher' | grep -vcE '^Z|grep')"
+if [ -n "$KEEP" ]; then echo "logs kept in $W"; else rm -rf $W; fi

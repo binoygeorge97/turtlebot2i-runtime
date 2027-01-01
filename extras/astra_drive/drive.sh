@@ -9,6 +9,18 @@
 #   drive.sh fwd CM           forward, at most 20 cm; returns when the move has ended
 #   drive.sh go CM            the same, but returns at once: send the next "go" or
 #                             "fwd" before it ends and the robot keeps rolling
+#   drive.sh line CM [OFFSET_CM]   follow a straight line with LQR: 10 to 200 cm long,
+#                             lying OFFSET_CM to the robot's left (negative: right,
+#                             at most 20 either way, default 0). Returns when it has
+#                             ended, and prints how the sideways error went
+#   drive.sh arc RADIUS_CM DEG     follow an arc with LQR, + is to the left
+#   drive.sh then line CM | then arc RADIUS_CM DEG    the same, but returns at once:
+#                             send the next piece before it ends and it is added on
+#   drive.sh pathlog          how the sideways error went on the last path
+#   drive.sh lqr [Y_MM HEADING_DEG]   what LQR counts as a large error, for the paths
+#                             that follow: sideways 5..500 mm, heading 2..90 degrees.
+#                             Smaller is keener. 50 20 is what it starts with. Alone,
+#                             it says what they are now. Moves nothing
 #   drive.sh left DEG         turn left, at most 30 degrees
 #   drive.sh right DEG        turn right, at most 30 degrees
 #   drive.sh stop             end the current move now
@@ -47,8 +59,9 @@ ARMED=/tmp/tb_armed
 [ -e $STOP ] && rm -f $ARMED
 PORT=47800       # the watcher tells the drive program here
 CMD_PORT=47801   # and the drive program takes requests here
-BUDGET_S=60
+BUDGET_S=${BUDGET_S:-60}   # seconds of motion per start; a 1.2 m path takes 33
 mkdir -p $D
+PATH_LOG=$(dirname "$0")/path_log.py; [ -f "$PATH_LOG" ] || PATH_LOG=~/tools/path_log.py
 watcher_pid() { pgrep -x astra_guard; }
 # -o: the oldest one. The stop guard is a child with the same name, and a
 # pipe through head would always succeed, running or not.
@@ -98,6 +111,39 @@ case "$1" in
     ;;
   release) rm -f $STOP; touch $ARMED; echo "released and armed"; drive_pid >/dev/null && ask clear ;;
   lock) rm -f $ARMED; touch $STOP; echo "locked" ;;
+  then|line|arc)
+    WAIT=; [ "$1" = then ] && { WAIT=--no-wait; shift; }
+    num() { case "$1" in ''|-|*[!0-9-]*|?*-*) return 1;; esac; }
+    m() { echo "scale=3; $1/100" | bc; }
+    if [ "$1" = line ]; then
+      OFFSET=${3:-0}
+      num "$2" && num "$OFFSET" || { echo "give whole numbers: line CM [OFFSET_CM]"; exit 2; }
+      [ "$2" -ge 10 ] && [ "$2" -le 200 ] || { echo "a line is 10..200 cm"; exit 2; }
+      [ "$OFFSET" -ge -20 ] && [ "$OFFSET" -le 20 ] || { echo "the offset is -20..20 cm"; exit 2; }
+      ask --timeout 150 $WAIT line "$(m "$2")" "$(m "$OFFSET")" | tee $D/answer.txt; RC=${PIPESTATUS[0]}
+    elif [ "$1" = arc ]; then
+      num "$2" && num "$3" || { echo "give whole numbers: arc RADIUS_CM DEG"; exit 2; }
+      ask --timeout 150 $WAIT arc "$(m "$2")" "$3" | tee $D/answer.txt; RC=${PIPESTATUS[0]}
+    else
+      echo "then line CM | then arc RADIUS_CM DEG"; exit 2
+    fi
+    [ $RC = 3 ] && echo "NOT MOVING: the drive program is not running (drive.sh start)"
+    [ -e $STOP ] && rm -f $ARMED
+    # A path that ran and ended (not a refusal): how the sideways error went.
+    if grep -q "^done\|^stopped" $D/answer.txt; then
+      sleep 1   # the log is written once the robot is at rest
+      python3 $PATH_LOG $D/drive.csv
+      grep "path waiting\|path carries on" $D/drive.log | tail -6
+    fi
+    exit $RC
+    ;;
+  pathlog) python3 $PATH_LOG $D/drive.csv --rows ;;
+  lqr)
+    if [ -z "$2" ]; then ask lqr; exit $?; fi
+    case "$2$3" in ''|*[!0-9]*) echo "give whole numbers: lqr Y_MM HEADING_DEG"; exit 2;; esac
+    [ -n "$3" ] || { echo "give both: lqr Y_MM HEADING_DEG"; exit 2; }
+    ask lqr "$(echo "scale=3; $2/1000" | bc)" "$3"
+    ;;
   fwd|go|left|right)
     AMOUNT=$2
     case "$AMOUNT" in ''|*[!0-9]*) echo "give a whole number"; exit 2;; esac
